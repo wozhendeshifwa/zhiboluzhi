@@ -111,6 +111,8 @@ async function startLiveFixture(initialState = {}) {
     liveStatus: 1,
     liveTime: "2026-11-29 20:00:00",
     playToken: "fresh-1",
+    infoCalls: 0,
+    offlineAfterInfoCalls: null,
     ...initialState
   };
   const server = createServer((request, response) => {
@@ -126,6 +128,13 @@ async function startLiveFixture(initialState = {}) {
       return;
     }
     if (url.pathname === "/room/v1/Room/get_info") {
+      state.infoCalls += 1;
+      if (
+        state.offlineAfterInfoCalls &&
+        state.infoCalls >= state.offlineAfterInfoCalls
+      ) {
+        state.liveStatus = 0;
+      }
       response.end(
         JSON.stringify({
           code: 0,
@@ -261,6 +270,71 @@ test("live room creates a persisted session and first MPEG-TS fragment", async (
     assert.ok(
       invocations[0].args.some(arg =>
         String(arg).includes("/live/stream.flv")
+      )
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("room status is checked while a long recording connection stays open", async () => {
+  const environment = await isolatedEnvironment();
+  const fixture = await startLiveFixture({ offlineAfterInfoCalls: 3 });
+  const ffmpegPidPath = path.join(environment.root, "ffmpeg-pid.txt");
+  const apiEnv = {
+    BILI_REC_API_BASE: fixture.baseUrl,
+    BILI_REC_FFMPEG_COMMAND: JSON.stringify([
+      process.execPath,
+      slowFfmpegPath
+    ]),
+    BILI_REC_ROOM_CHECK_INTERVAL_MS: "50",
+    FAKE_FFMPEG_PID_PATH: ffmpegPidPath
+  };
+  try {
+    await addTarget(environment, apiEnv);
+    const result = await Promise.race([
+      runCli(["run", "--once"], environment, {
+        ...apiEnv,
+        BILI_REC_NOW: "2026-11-29T20:01:00+08:00"
+      }),
+      delay(5000).then(() => ({ timedOut: true }))
+    ]);
+    assert.ok(!result.timedOut, "room polling did not interrupt recording");
+    assert.equal(result.code, 0, result.stderr);
+    assert.ok(fixture.state.infoCalls >= 3);
+    const manifests = await readManifests(environment);
+    assert.equal(manifests.length, 1);
+    assert.equal(manifests[0].state, "awaiting_reconnect");
+    assert.equal(manifests[0].fragments[0].state, "interrupted");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("cross-midnight live time reserves the opening date and time", async () => {
+  const environment = await isolatedEnvironment();
+  const fixture = await startLiveFixture({
+    liveTime: "2026-11-29 23:55:00"
+  });
+  const apiEnv = {
+    BILI_REC_API_BASE: fixture.baseUrl,
+    BILI_REC_NOW: "2026-11-29T23:56:00+08:00"
+  };
+  try {
+    await addTarget(environment, apiEnv);
+    assert.equal(
+      (await runCli(["run", "--once"], environment, apiEnv)).code,
+      0
+    );
+    const manifests = await readManifests(environment);
+    assert.equal(manifests.length, 1);
+    assert.equal(
+      manifests[0].reservedOutputPath,
+      path.join(
+        environment.outputDir,
+        "独夫之心",
+        "2026-11-29",
+        "23-55_测试直播.mp4"
       )
     );
   } finally {

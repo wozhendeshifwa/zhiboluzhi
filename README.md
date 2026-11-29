@@ -64,11 +64,14 @@ the task back after creation. If scheduling policy rejects the task,
 is explicitly marked as a test. Same-room duplicate live notifications are
 deduplicated by canonical room id and platform `liveTime`.
 
-`bili-rec doctor --json` checks configuration, Node, FFmpeg, API access, output
+`bili-rec status --json` includes the output volume, available bytes/GiB and
+the 10 GiB safety reserve even when the worker is not running. `bili-rec
+doctor --json` checks configuration, Node, FFmpeg, ffprobe, API access, output
 volume, worker and startup state. It exits with `4` if any check fails.
 
-For a live target, one recording connection is written before the next poll;
-connection failures use a capped 2/5/15/30/60-second retry delay.
+For a live target, room status continues to be checked every 15 seconds while
+the current connection is recording. Connection failures use a capped
+2/5/15/30/60-second retry delay.
 
 Live connections write MPEG-TS fragments below:
 
@@ -108,6 +111,8 @@ Tests override both paths with `BILI_REC_DATA_DIR` and
 `BILI_REC_OUTPUT_ROOT`. Tests also inject a local Bilibili API fixture, a
 deterministic clock, and an FFmpeg command through
 `BILI_REC_FFMPEG_COMMAND`; they never read or modify the user's real config.
+Daily logs are retained for 30 days with a 200 MiB total cap; only
+`recorder-YYYY-MM-DD.log` files are pruned.
 
 ## Exit codes
 

@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { commandFromValue, runProcess } from "./process-runner.mjs";
 import { addFragment, saveSession } from "./session.mjs";
 
 export const RETRY_DELAYS_MS = [2000, 5000, 15000, 30000, 60000];
@@ -28,14 +28,10 @@ export function redactSensitiveText(value) {
 }
 
 function commandFromEnvironment(env) {
-  if (env.BILI_REC_FFMPEG_COMMAND) {
-    const parsed = JSON.parse(env.BILI_REC_FFMPEG_COMMAND);
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      throw new Error("BILI_REC_FFMPEG_COMMAND 必须是非空 JSON 数组");
-    }
-    return parsed.map(String);
-  }
-  return [env.BILI_REC_FFMPEG_PATH || "ffmpeg"];
+  return commandFromValue(
+    env.BILI_REC_FFMPEG_COMMAND,
+    env.BILI_REC_FFMPEG_PATH || "ffmpeg"
+  );
 }
 
 function selectPlayInfo(data) {
@@ -84,45 +80,6 @@ export async function choosePlayInfo(playInfo) {
     throw new Error("直播播放信息没有可用的 HTTP 流");
   }
   return selected;
-}
-
-async function runCommand(command, args, { signal } = {}) {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      resolve({
-        code: null,
-        stderr: "",
-        aborted: true,
-        abortReason: signal.reason
-      });
-      return;
-    }
-    const [executable, ...prefix] = command;
-    const child = spawn(executable, [...prefix, ...args], {
-      windowsHide: true,
-      stdio: ["ignore", "ignore", "pipe"]
-    });
-    let stderr = "";
-    let aborted = false;
-    let abortReason = null;
-    const onAbort = () => {
-      aborted = true;
-      abortReason = signal.reason;
-      child.kill();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    child.stderr.on("data", chunk => {
-      stderr += chunk;
-      if (stderr.length > 256 * 1024) {
-        stderr = stderr.slice(-256 * 1024);
-      }
-    });
-    child.on("error", reject);
-    child.on("exit", code => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve({ code: code ?? -1, stderr, aborted, abortReason });
-    });
-  });
 }
 
 export async function recordOneFragment({
@@ -177,7 +134,7 @@ export async function recordOneFragment({
   const logPath = fragment.path.replace(/\.ts$/i, ".ffmpeg.log");
   let result;
   try {
-    result = await runCommand(command, args, { signal });
+    result = await runProcess(command, args, { signal });
   } catch (error) {
     result = { code: -1, stderr: error.message };
   }

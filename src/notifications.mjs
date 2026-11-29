@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
 import { appendFile, readFile } from "node:fs/promises";
-import { fileExists, writeJsonAtomic } from "./config.mjs";
+import { fileExists } from "./config.mjs";
+import { writeJsonAtomic } from "./json-store.mjs";
 import { pollOnce } from "./monitor.mjs";
+import { runProcess } from "./process-runner.mjs";
 import { writeLog } from "./logger.mjs";
 
 function notificationStatePath(paths) {
@@ -35,7 +36,7 @@ async function loadNotificationState(paths) {
   }
 }
 
-async function showWindowsToast(item) {
+async function showWindowsToast(notificationEvent) {
   const escapeXml = value =>
     String(value)
       .replaceAll("&", "&amp;")
@@ -43,8 +44,8 @@ async function showWindowsToast(item) {
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;")
       .replaceAll("'", "&apos;");
-  const title = escapeXml(item.title || "直播已开播");
-  const anchor = escapeXml(item.name || "B站主播");
+  const title = escapeXml(notificationEvent.title || "直播已开播");
+  const anchor = escapeXml(notificationEvent.name || "B站主播");
   const script = [
     "$ErrorActionPreference = 'Stop'",
     "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
@@ -57,25 +58,18 @@ async function showWindowsToast(item) {
     "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Microsoft.Windows.PowerShell').Show($toast)"
   ].join("; ");
   const encoded = Buffer.from(script, "utf16le").toString("base64");
-  const result = await new Promise((resolve, reject) => {
-    const child = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] }
-    );
-    let stderr = "";
-    child.stderr.on("data", chunk => {
-      stderr += chunk;
-    });
-    child.on("error", reject);
-    child.on("exit", code => resolve({ code: code ?? -1, stderr }));
-  });
+  const result = await runProcess("powershell.exe", [
+    "-NoProfile",
+    "-NonInteractive",
+    "-EncodedCommand",
+    encoded
+  ]);
   if (result.code !== 0) {
     throw new Error(result.stderr.trim() || `Toast 退出码 ${result.code}`);
   }
 }
 
-async function notify({ item, env }) {
+async function notify({ notificationEvent, env }) {
   if (env.BILI_REC_NOTIFICATION_BACKEND === "fixture") {
     if (env.BILI_REC_NOTIFICATION_FAIL === "1") {
       throw new Error("simulated notification failure");
@@ -85,84 +79,25 @@ async function notify({ item, env }) {
     }
     await appendFile(
       env.BILI_REC_NOTIFICATION_FIXTURE_PATH,
-      `${JSON.stringify(item)}\n`,
+      `${JSON.stringify(notificationEvent)}\n`,
       "utf8"
     );
     return;
   }
-  await showWindowsToast(item);
+  await showWindowsToast(notificationEvent);
 }
 
 export async function sendTestNotification({ env, paths, now = new Date() }) {
-  const item = {
+  const notificationEvent = {
     event: "notification_test",
     name: "BiliRecorder",
     title: "测试通知",
     liveTime: null,
     notifiedAt: now.toISOString()
   };
-  await notify({ item, env });
+  await notify({ notificationEvent, env });
   await writeLog(paths, "info", "notification_test_sent", {}, now);
-  return item;
-}
-
-export async function dispatchLiveNotifications({
-  state,
-  paths,
-  env,
-  now = new Date()
-}) {
-  const notificationState = await loadNotificationState(paths);
-  const notified = new Set(notificationState.notified);
-  let failure = null;
-  for (const target of state.targets || []) {
-    if (Number(target.liveStatus) !== 1 || !target.liveTime) {
-      continue;
-    }
-    const key = `bilibili:${target.canonicalRoomId}:${target.liveTime}`;
-    if (notified.has(key)) {
-      continue;
-    }
-    const item = {
-      event: "live_started",
-      key,
-      canonicalRoomId: String(target.canonicalRoomId),
-      name: target.name,
-      title: target.title || "",
-      liveTime: String(target.liveTime),
-      notifiedAt: now.toISOString()
-    };
-    try {
-      await notify({ item, env });
-      notified.add(key);
-      await writeJsonAtomic(notificationStatePath(paths), {
-        version: 1,
-        notified: [...notified]
-      });
-      await writeLog(
-        paths,
-        "info",
-        "live_notification_sent",
-        { canonicalRoomId: target.canonicalRoomId, liveTime: target.liveTime },
-        now
-      );
-    } catch (error) {
-      failure = `notification_failed: ${error.message}`;
-      await writeLog(
-        paths,
-        "error",
-        "notification_failed",
-        { canonicalRoomId: target.canonicalRoomId, error: error.message },
-        now
-      );
-    }
-  }
-  if (failure) {
-    const updated = { ...state, lastError: failure };
-    await writeJsonAtomic(paths.statePath, updated);
-    return updated;
-  }
-  return state;
+  return notificationEvent;
 }
 
 async function notifyLiveTarget({ target, room, paths, env, now }) {
@@ -177,7 +112,7 @@ async function notifyLiveTarget({ target, room, paths, env, now }) {
     if (notified.has(key)) {
       return { sent: false, failure: null };
     }
-    const item = {
+    const notificationEvent = {
       event: "live_started",
       key,
       canonicalRoomId: String(target.canonicalRoomId),
@@ -187,7 +122,7 @@ async function notifyLiveTarget({ target, room, paths, env, now }) {
       notifiedAt: now.toISOString()
     };
     try {
-      await notify({ item, env });
+      await notify({ notificationEvent, env });
       notified.add(key);
       await writeJsonAtomic(notificationStatePath(paths), {
         version: 1,

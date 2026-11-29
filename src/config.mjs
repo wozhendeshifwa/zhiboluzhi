@@ -4,13 +4,12 @@ import {
   mkdir,
   readFile,
   readdir,
-  rename,
   rm,
-  writeFile
 } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeJsonAtomic } from "./json-store.mjs";
 
 export const MAX_TARGETS = 2;
 export const MAX_BACKUPS = 5;
@@ -58,18 +57,6 @@ export async function fileExists(filename) {
     () => true,
     () => false
   );
-}
-
-export async function writeJsonAtomic(filename, value) {
-  await mkdir(path.dirname(filename), { recursive: true });
-  const temporary = `${filename}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  try {
-    await rename(temporary, filename);
-  } catch (error) {
-    await rm(temporary, { force: true });
-    throw error;
-  }
 }
 
 async function pruneBackups(backupDir) {

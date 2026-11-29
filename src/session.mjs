@@ -4,13 +4,12 @@ import {
   mkdir,
   readFile,
   readdir,
-  rename,
   rm,
   stat,
-  writeFile
 } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
+import { writeJsonAtomic } from "./json-store.mjs";
 
 const ACTIVE_STATES = new Set([
   "recording",
@@ -28,18 +27,6 @@ async function exists(filename) {
     () => true,
     () => false
   );
-}
-
-async function writeJsonAtomic(filename, value) {
-  await mkdir(path.dirname(filename), { recursive: true });
-  const temporary = `${filename}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  try {
-    await rename(temporary, filename);
-  } catch (error) {
-    await rm(temporary, { force: true });
-    throw error;
-  }
 }
 
 function shanghaiParts(date) {
