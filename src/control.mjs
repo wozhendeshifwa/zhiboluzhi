@@ -213,7 +213,15 @@ export async function runWorker({ env, paths }) {
   const control = await startWorkerControlServer({
     pipePath,
     token,
-    getState: () => state,
+    getState: () => ({
+      ...state,
+      worker: {
+        ...(state.worker || {}),
+        running: !stopping,
+        pid: process.pid,
+        startedAt
+      }
+    }),
     onReload: async () => (await readConfig(paths)).targets.length,
     onStop: () => {
       stopping = true;
