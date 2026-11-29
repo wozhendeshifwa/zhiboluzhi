@@ -86,14 +86,24 @@ export async function choosePlayInfo(playInfo) {
   return selected;
 }
 
-async function runCommand(command, args) {
+async function runCommand(command, args, { signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      resolve({ code: null, stderr: "", aborted: true });
+      return;
+    }
     const [executable, ...prefix] = command;
     const child = spawn(executable, [...prefix, ...args], {
       windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"]
     });
     let stderr = "";
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      child.kill();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     child.stderr.on("data", chunk => {
       stderr += chunk;
       if (stderr.length > 256 * 1024) {
@@ -102,7 +112,8 @@ async function runCommand(command, args) {
     });
     child.on("error", reject);
     child.on("exit", code => {
-      resolve({ code: code ?? -1, stderr });
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ code: code ?? -1, stderr, aborted });
     });
   });
 }
@@ -111,7 +122,8 @@ export async function recordOneFragment({
   session,
   playInfo,
   env = process.env,
-  now = new Date()
+  now = new Date(),
+  signal
 }) {
   const selected = await choosePlayInfo(playInfo);
   const command = commandFromEnvironment(env);
@@ -158,7 +170,7 @@ export async function recordOneFragment({
   const logPath = fragment.path.replace(/\.ts$/i, ".ffmpeg.log");
   let result;
   try {
-    result = await runCommand(command, args);
+    result = await runCommand(command, args, { signal });
   } catch (error) {
     result = { code: -1, stderr: error.message };
   }
@@ -169,10 +181,13 @@ export async function recordOneFragment({
   fragment.bytes = info?.size || 0;
   const endedAt = env.BILI_REC_NOW ? now : new Date();
   fragment.endedAt = endedAt.toISOString();
-  fragment.state =
-    result.code === 0 && fragment.bytes > 0 ? "captured" : "failed";
+  fragment.state = result.aborted
+    ? "interrupted"
+    : result.code === 0 && fragment.bytes > 0
+      ? "captured"
+      : "failed";
   session.manifest.lastLiveObservedAt = fragment.endedAt;
-  session.manifest.state = "reconnecting";
+  session.manifest.state = result.aborted ? "interrupted" : "reconnecting";
   session.manifest.lastError =
     fragment.state === "failed"
       ? `ffmpeg_exit_${result.code}: ${safeStderr.trim().slice(0, 500)}`

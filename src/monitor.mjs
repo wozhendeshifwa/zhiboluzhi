@@ -13,6 +13,18 @@ function nowFromEnvironment(env) {
   return env.BILI_REC_NOW ? new Date(env.BILI_REC_NOW) : new Date();
 }
 
+function abortError() {
+  const error = new Error("监听已取消");
+  error.name = "AbortError";
+  return error;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw abortError();
+  }
+}
+
 function targetState(target, phase, room, extra = {}) {
   return {
     roomId: target.roomId,
@@ -28,9 +40,17 @@ function targetState(target, phase, room, extra = {}) {
   };
 }
 
-async function processTarget({ target, paths, env, now }) {
+async function processTarget({
+  target,
+  paths,
+  env,
+  now,
+  signal,
+  onLiveDetected
+}) {
   let logFailure = null;
   try {
+    throwIfAborted(signal);
     const room = await getRoomStatus(target, env);
     const liveStatus = Number(room.live_status);
     if (liveStatus !== 1) {
@@ -75,14 +95,18 @@ async function processTarget({ target, paths, env, now }) {
       room,
       now
     });
+    await onLiveDetected?.({ target, room, session, now });
+    throwIfAborted(signal);
     const playInfo = await getRoomPlayInfo(target, env);
     const recording = await recordOneFragment({
       session,
       playInfo,
       env,
-      now
+      now,
+      signal
     });
     const failed = recording.fragment.state !== "captured";
+    const interrupted = recording.fragment.state === "interrupted";
     const logResult = await writeLog(
       paths,
       failed ? "error" : "info",
@@ -106,14 +130,14 @@ async function processTarget({ target, paths, env, now }) {
     return {
       state: targetState(
         target,
-        failed ? "error" : "reconnecting",
+        interrupted ? "stopping" : failed ? "error" : "reconnecting",
         room,
         {
           now,
           sessionId: session.manifest.sessionId,
           sessionState: session.manifest.state,
           fragmentCount: session.manifest.fragments.length,
-          lastError: failed ? session.manifest.lastError : null,
+          lastError: failed && !interrupted ? session.manifest.lastError : null,
           currentFragment: {
             index: recording.fragment.index,
             path: recording.fragment.path,
@@ -133,14 +157,16 @@ async function processTarget({ target, paths, env, now }) {
       target.canonicalRoomId
     );
     if (active) {
-      active.manifest.state = "reconnecting";
-      active.manifest.lastError = error.message;
+      active.manifest.state =
+        error.name === "AbortError" ? "interrupted" : "reconnecting";
+      active.manifest.lastError =
+        error.name === "AbortError" ? null : error.message;
       await saveSession(active.manifest, active.paths);
     }
     const logResult = await writeLog(
       paths,
-      "error",
-      "room_poll_failed",
+      error.name === "AbortError" ? "info" : "error",
+      error.name === "AbortError" ? "room_poll_cancelled" : "room_poll_failed",
       {
         roomId: target.roomId,
         canonicalRoomId: target.canonicalRoomId,
@@ -152,13 +178,18 @@ async function processTarget({ target, paths, env, now }) {
       logFailure = logResult.error;
     }
     return {
-      state: targetState(target, "error", null, {
+      state: targetState(
+        target,
+        error.name === "AbortError" ? "stopping" : "error",
+        null,
+        {
         now,
         sessionId: active?.manifest.sessionId || null,
         sessionState: active?.manifest.state || null,
         fragmentCount: active?.manifest.fragments.length || 0,
-        lastError: error.message
-      }),
+        lastError: error.name === "AbortError" ? null : error.message
+        }
+      ),
       logFailure
     };
   }
@@ -168,11 +199,20 @@ export async function pollOnce({
   config,
   paths,
   env = process.env,
-  now = nowFromEnvironment(env)
+  now = nowFromEnvironment(env),
+  signal,
+  onLiveDetected
 }) {
   const processed = await Promise.all(
     config.targets.map(target =>
-      processTarget({ target, paths, env, now })
+      processTarget({
+        target,
+        paths,
+        env,
+        now,
+        signal,
+        onLiveDetected
+      })
     )
   );
   const logFailure = processed.find(item => item.logFailure)?.logFailure;

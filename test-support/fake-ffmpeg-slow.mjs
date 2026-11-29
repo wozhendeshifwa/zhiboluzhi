@@ -8,4 +8,7 @@ if (outputIndex < 0 || !args[outputIndex + 1]) {
 }
 
 await writeFile(args[outputIndex + 1], Buffer.from("INTERRUPTED_TS\n"));
+if (process.env.FAKE_FFMPEG_PID_PATH) {
+  await writeFile(process.env.FAKE_FFMPEG_PID_PATH, `${process.pid}\n`, "utf8");
+}
 setInterval(() => {}, 1000);

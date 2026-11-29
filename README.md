@@ -2,8 +2,9 @@
 
 `bili-rec` is a Windows-first, headless Bilibili live recorder. The current
 implementation provides configuration, target registration, room monitoring,
+background process control, logs, startup integration and live notifications.
 persisted live sessions, and MPEG-TS fragment capture. Final MP4 publication
-and Windows auto-start are built on later tickets.
+is built on a later ticket.
 
 ## Requirements
 
@@ -30,14 +31,44 @@ bili-rec init
 bili-rec target add 59907
 bili-rec config validate
 bili-rec run --once
+bili-rec start
 bili-rec status
+bili-rec doctor
+bili-rec notify test
 bili-rec logs tail --lines 50
+bili-rec stop
 ```
 
-`run --once` polls every configured target once. For a live target it waits for
-one recording connection to end, then returns. `run` keeps polling every 15
-seconds and stops with `Ctrl+C`; connection failures use a capped
-2/5/15/30/60-second retry delay.
+`run --once` polls every configured target once. `run` keeps polling every 15
+seconds and stops with `Ctrl+C`.
+
+`start` launches one hidden background worker. `status` communicates with it
+over a current-user Windows named pipe; running it again does not create a
+second worker. `stop` performs an idempotent graceful stop.
+
+## Windows login startup
+
+```powershell
+bili-rec install-startup
+bili-rec startup-status --json
+bili-rec uninstall-startup
+```
+
+The preferred mechanism is the current-user scheduled task
+`\BiliRecorder\Autostart`, triggered 30 seconds after login. The installer reads
+the task back after creation. If scheduling policy rejects the task,
+`bili-rec` falls back to the current user's Startup folder and reports
+`startup-folder-fallback`; if both fail, the exit code is `5`.
+
+`bili-rec notify test` uses the same notification adapter as a live event but
+is explicitly marked as a test. Same-room duplicate live notifications are
+deduplicated by canonical room id and platform `liveTime`.
+
+`bili-rec doctor --json` checks configuration, Node, FFmpeg, API access, output
+volume, worker and startup state. It exits with `4` if any check fails.
+
+For a live target, one recording connection is written before the next poll;
+connection failures use a capped 2/5/15/30/60-second retry delay.
 
 Live connections write MPEG-TS fragments below:
 
