@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, readdir } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import {
+  controlPipePath
+} from "../src/control.mjs";
+import { resolveRuntimePaths } from "../src/config.mjs";
 
 const cliPath = path.resolve("src/cli.mjs");
+const fakeFfmpegPath = path.resolve("test-support/fake-ffmpeg.mjs");
+const slowFfmpegPath = path.resolve("test-support/fake-ffmpeg-slow.mjs");
 
 async function runCli(args, { dataDir, outputDir, env = {} }) {
   return new Promise((resolve, reject) => {
@@ -85,6 +93,44 @@ async function startOfflineFixture() {
       );
       return;
     }
+    if (
+      url.pathname ===
+      "/xlive/web-room/v2/index/getRoomPlayInfo"
+    ) {
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      response.end(
+        JSON.stringify({
+          code: 0,
+          data: {
+            playurl_info: {
+              playurl: {
+                stream: [
+                  {
+                    protocol_name: "http_stream",
+                    format: [
+                      {
+                        format_name: "flv",
+                        codec: [
+                          {
+                            codec_name: "avc",
+                            current_qn: 250,
+                            base_url: "/slow.flv",
+                            url_info: [
+                              { host: origin, extra: "?token=test" }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        })
+      );
+      return;
+    }
     response.statusCode = 404;
     response.end(JSON.stringify({ code: 404, message: "not found" }));
   });
@@ -97,6 +143,34 @@ async function startOfflineFixture() {
     baseUrl: `http://127.0.0.1:${server.address().port}`,
     close: () => new Promise(resolve => server.close(resolve))
   };
+}
+
+async function waitUntil(check, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await check();
+    if (result) {
+      return result;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error("等待条件超时");
+}
+
+async function fileExists(filename) {
+  return access(filename, fsConstants.F_OK).then(
+    () => true,
+    () => false
+  );
+}
+
+function processExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function workerEnv(env, fixture) {
@@ -180,6 +254,10 @@ test("live notifications are deduplicated by room and liveTime and failures do n
   const notificationPath = path.join(env.root, "notifications.ndjson");
   const extraEnv = {
     BILI_REC_API_BASE: fixture.baseUrl,
+    BILI_REC_FFMPEG_COMMAND: JSON.stringify([
+      process.execPath,
+      fakeFfmpegPath
+    ]),
     BILI_REC_NOTIFICATION_BACKEND: "fixture",
     BILI_REC_NOTIFICATION_FIXTURE_PATH: notificationPath
   };
@@ -421,6 +499,143 @@ test("startup installs through the Windows adapter, reports fallback, and fails 
     });
     assert.equal(JSON.parse(afterRemove.stdout).mechanism, "none");
   } finally {
+    await fixture.close();
+  }
+});
+
+test("live notification is emitted before a slow recording ends and stop cancels it", async () => {
+  const env = await isolatedEnvironment();
+  const fixture = await startOfflineFixture();
+  fixture.state.liveStatus = 1;
+  fixture.state.liveTime = "2026-11-29 20:00:00";
+  fixture.state.title = "慢速直播";
+  const notificationPath = path.join(env.root, "notifications.ndjson");
+  const ffmpegPidPath = path.join(env.root, "ffmpeg.pid");
+  const extraEnv = {
+    BILI_REC_API_BASE: fixture.baseUrl,
+    BILI_REC_PIPE_KEY: env.pipeKey,
+    BILI_REC_WORKER_INTERVAL_MS: "50",
+    BILI_REC_NOTIFICATION_BACKEND: "fixture",
+    BILI_REC_NOTIFICATION_FIXTURE_PATH: notificationPath,
+    BILI_REC_FFMPEG_COMMAND: JSON.stringify([
+      process.execPath,
+      slowFfmpegPath
+    ]),
+    FAKE_FFMPEG_PID_PATH: ffmpegPidPath
+  };
+  try {
+    assert.equal((await runCli(["init"], env)).code, 0);
+    assert.equal(
+      (
+        await runCli(["target", "add", "59907"], {
+          ...env,
+          env: extraEnv
+        })
+      ).code,
+      0
+    );
+    assert.equal(
+      (await runCli(["start"], { ...env, env: extraEnv })).code,
+      0
+    );
+
+    const notification = await waitUntil(async () => {
+      if (!(await fileExists(notificationPath))) {
+        return null;
+      }
+      return JSON.parse((await readFile(notificationPath, "utf8")).trim());
+    });
+    assert.equal(notification.event, "live_started");
+    assert.equal(notification.liveTime, "2026-11-29 20:00:00");
+
+    const ffmpegPid = await waitUntil(async () => {
+      if (!(await fileExists(ffmpegPidPath))) {
+        return null;
+      }
+      return Number((await readFile(ffmpegPidPath, "utf8")).trim());
+    });
+    const workRoot = path.join(env.outputDir, ".work");
+    const manifestPath = await waitUntil(async () => {
+      const names = await readdir(workRoot).catch(() => []);
+      for (const name of names) {
+        const filename = path.join(workRoot, name, "manifest.json");
+        if (!(await fileExists(filename))) {
+          continue;
+        }
+        const manifest = JSON.parse(await readFile(filename, "utf8"));
+        if (manifest.fragments[0]?.state === "recording") {
+          return filename;
+        }
+      }
+      return null;
+    });
+    assert.equal(processExists(ffmpegPid), true);
+
+    const stopped = await runCli(["stop"], { ...env, env: extraEnv });
+    assert.equal(stopped.code, 0, stopped.stderr);
+    await waitUntil(() => !processExists(ffmpegPid));
+
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    assert.equal(manifest.state, "interrupted");
+    assert.equal(manifest.fragments[0].state, "interrupted");
+    const diskState = JSON.parse(
+      await readFile(path.join(env.dataDir, "state.json"), "utf8")
+    );
+    assert.equal(diskState.worker.running, false);
+  } finally {
+    await runCli(["stop"], { ...env, env: extraEnv }).catch(() => {});
+    await fixture.close();
+  }
+});
+
+test("control operations use unavailable and timeout exit codes", async () => {
+  const env = await isolatedEnvironment();
+  const fixture = await startOfflineFixture();
+  const baseEnv = {
+    BILI_REC_API_BASE: fixture.baseUrl,
+    BILI_REC_PIPE_KEY: env.pipeKey
+  };
+  let hangingServer = null;
+  try {
+    assert.equal((await runCli(["init"], env)).code, 0);
+    assert.equal(
+      (
+        await runCli(["target", "add", "59907"], {
+          ...env,
+          env: baseEnv
+        })
+      ).code,
+      0
+    );
+
+    const unavailable = await runCli(["reload"], {
+      ...env,
+      env: baseEnv
+    });
+    assert.equal(unavailable.code, 3);
+
+    const controls = resolveRuntimePaths({
+      ...process.env,
+      BILI_REC_DATA_DIR: env.dataDir
+    });
+    hangingServer = net.createServer(socket => {
+      socket.on("data", () => {});
+    });
+    await new Promise((resolve, reject) => {
+      hangingServer.once("error", reject);
+      hangingServer.listen(controlPipePath(baseEnv, controls), resolve);
+    });
+    const timeoutEnv = {
+      ...baseEnv,
+      BILI_REC_CONTROL_TIMEOUT_MS: "100"
+    };
+    assert.equal((await runCli(["reload"], { ...env, env: timeoutEnv })).code, 6);
+    assert.equal((await runCli(["stop"], { ...env, env: timeoutEnv })).code, 6);
+    assert.equal((await runCli(["start"], { ...env, env: timeoutEnv })).code, 6);
+  } finally {
+    if (hangingServer) {
+      await new Promise(resolve => hangingServer.close(resolve));
+    }
     await fixture.close();
   }
 });

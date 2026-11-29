@@ -8,6 +8,17 @@ function notificationStatePath(paths) {
   return paths.notificationStatePath;
 }
 
+let notificationStateQueue = Promise.resolve();
+
+async function withNotificationStateLock(work) {
+  const run = notificationStateQueue.then(work, work);
+  notificationStateQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
 async function loadNotificationState(paths) {
   const filename = notificationStatePath(paths);
   if (!(await fileExists(filename))) {
@@ -154,7 +165,78 @@ export async function dispatchLiveNotifications({
   return state;
 }
 
+async function notifyLiveTarget({ target, room, paths, env, now }) {
+  const liveTime = room?.live_time;
+  if (Number(room?.live_status) !== 1 || !liveTime) {
+    return { sent: false, failure: null };
+  }
+  return withNotificationStateLock(async () => {
+    const notificationState = await loadNotificationState(paths);
+    const notified = new Set(notificationState.notified);
+    const key = `bilibili:${target.canonicalRoomId}:${liveTime}`;
+    if (notified.has(key)) {
+      return { sent: false, failure: null };
+    }
+    const item = {
+      event: "live_started",
+      key,
+      canonicalRoomId: String(target.canonicalRoomId),
+      name: target.name,
+      title: room.title || "",
+      liveTime: String(liveTime),
+      notifiedAt: now.toISOString()
+    };
+    try {
+      await notify({ item, env });
+      notified.add(key);
+      await writeJsonAtomic(notificationStatePath(paths), {
+        version: 1,
+        notified: [...notified]
+      });
+      await writeLog(
+        paths,
+        "info",
+        "live_notification_sent",
+        { canonicalRoomId: target.canonicalRoomId, liveTime },
+        now
+      );
+      return { sent: true, failure: null };
+    } catch (error) {
+      const failure = `notification_failed: ${error.message}`;
+      await writeLog(
+        paths,
+        "error",
+        "notification_failed",
+        { canonicalRoomId: target.canonicalRoomId, error: error.message },
+        now
+      );
+      return { sent: false, failure };
+    }
+  });
+}
+
 export async function pollWithNotifications(options) {
-  const state = await pollOnce(options);
-  return dispatchLiveNotifications({ ...options, state });
+  let notificationFailure = null;
+  const onLiveDetected = async ({ target, room, now }) => {
+    const result = await notifyLiveTarget({
+      target,
+      room,
+      paths: options.paths,
+      env: options.env,
+      now
+    });
+    if (result.failure) {
+      notificationFailure = result.failure;
+    }
+  };
+  const state = await pollOnce({ ...options, onLiveDetected });
+  if (notificationFailure) {
+    const failedState = { ...state, lastError: notificationFailure };
+    await writeJsonAtomic(options.paths.statePath, failedState);
+    return failedState;
+  }
+  if (String(state.lastError || "").startsWith("notification_failed:")) {
+    return { ...state, lastError: null };
+  }
+  return state;
 }

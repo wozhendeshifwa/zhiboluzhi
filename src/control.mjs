@@ -10,6 +10,15 @@ import { pollWithNotifications } from "./notifications.mjs";
 
 const cliPath = fileURLToPath(new URL("./cli.mjs", import.meta.url));
 
+export class ControlError extends Error {
+  constructor(message, exitCode = 1, code = "CONTROL_ERROR") {
+    super(message);
+    this.name = "ControlError";
+    this.exitCode = exitCode;
+    this.code = code;
+  }
+}
+
 function pipeIdentity(env, paths) {
   return (
     env.BILI_REC_PIPE_KEY ||
@@ -46,6 +55,10 @@ export async function ensureControlToken(paths) {
 function exchange(message, { env, paths, timeoutMs = 5000 }) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(controlPipePath(env, paths));
+    const effectiveTimeout = Math.max(
+      25,
+      Number(env.BILI_REC_CONTROL_TIMEOUT_MS || timeoutMs)
+    );
     let buffer = "";
     let settled = false;
     const finish = (error, value) => {
@@ -60,7 +73,7 @@ function exchange(message, { env, paths, timeoutMs = 5000 }) {
         resolve(value);
       }
     };
-    socket.setTimeout(timeoutMs);
+    socket.setTimeout(effectiveTimeout);
     socket.once("connect", () => {
       socket.write(`${JSON.stringify(message)}\n`);
     });
@@ -81,7 +94,9 @@ function exchange(message, { env, paths, timeoutMs = 5000 }) {
         finish(error);
       }
     });
-    socket.once("timeout", () => finish(new Error("worker 控制请求超时")));
+    socket.once("timeout", () =>
+      finish(new ControlError("worker 控制请求超时", 6, "CONTROL_TIMEOUT"))
+    );
     socket.once("error", finish);
   });
 }
@@ -92,9 +107,7 @@ export async function sendControl(command, { env, paths, timeoutMs }) {
     return await exchange({ command, token }, { env, paths, timeoutMs });
   } catch (error) {
     if (error.code === "ENOENT" || /pipe/i.test(error.message)) {
-      const unavailable = new Error("worker 未运行");
-      unavailable.code = "WORKER_UNAVAILABLE";
-      throw unavailable;
+      throw new ControlError("worker 未运行", 3, "WORKER_UNAVAILABLE");
     }
     throw error;
   }
@@ -127,7 +140,7 @@ export async function startWorker({ env, paths }) {
   }
   const config = await readConfig(paths);
   if (!config.targets.length) {
-    throw new Error("没有直播目标；请先运行 target add");
+    throw new ControlError("没有直播目标；请先运行 target add", 2);
   }
   const child = spawn(process.execPath, [cliPath, "__worker"], {
     env: { ...process.env, ...env },
@@ -148,7 +161,7 @@ export async function startWorker({ env, paths }) {
       };
     }
   }
-  throw new Error("worker 启动超时");
+  throw new ControlError("worker 启动超时", 6, "CONTROL_TIMEOUT");
 }
 
 export async function stopWorker({ env, paths }) {
@@ -192,6 +205,13 @@ export async function runWorker({ env, paths }) {
   state = await markWorkerState(paths, state, true, startedAt);
   let stopping = false;
   let timer = null;
+  let activeController = null;
+  let currentTick = null;
+  let shutdownPromise = null;
+  let resolveServerClosed;
+  const serverClosed = new Promise(resolve => {
+    resolveServerClosed = resolve;
+  });
 
   const server = net.createServer(socket => {
     let buffer = "";
@@ -201,7 +221,15 @@ export async function runWorker({ env, paths }) {
       if (newline < 0) {
         return;
       }
-      const message = JSON.parse(buffer.slice(0, newline));
+      let message;
+      try {
+        message = JSON.parse(buffer.slice(0, newline));
+      } catch {
+        socket.end(
+          `${JSON.stringify({ ok: false, error: "invalid control message" })}\n`
+        );
+        return;
+      }
       if (message.token !== token) {
         socket.end(`${JSON.stringify({ ok: false, error: "control token invalid" })}\n`);
         return;
@@ -226,21 +254,26 @@ export async function runWorker({ env, paths }) {
       }
       if (message.command === "stop") {
         stopping = true;
-        if (timer) {
-          clearTimeout(timer);
-        }
-        markWorkerState(paths, state, false, startedAt)
-          .then(stoppedState => {
-            state = stoppedState;
-            socket.end(`${JSON.stringify({ ok: true, state })}\n`);
-            server.close(() => process.exit(0));
-          })
-          .catch(error => {
-            socket.end(
-              `${JSON.stringify({ ok: false, error: error.message })}\n`
-            );
-            process.exit(1);
-          });
+        clearTimeout(timer);
+        activeController?.abort();
+        shutdownPromise ||= (async () => {
+          await currentTick?.catch(() => undefined);
+          const stoppedState = await markWorkerState(
+            paths,
+            state,
+            false,
+            startedAt
+          );
+          state = stoppedState;
+          socket.end(`${JSON.stringify({ ok: true, state })}\n`);
+          server.close(() => resolveServerClosed());
+        })();
+        shutdownPromise.catch(error => {
+          socket.end(
+            `${JSON.stringify({ ok: false, error: error.message })}\n`
+          );
+          server.close(() => resolveServerClosed());
+        });
         return;
       }
       socket.end(`${JSON.stringify({ ok: false, error: "unknown command" })}\n`);
@@ -262,36 +295,47 @@ export async function runWorker({ env, paths }) {
     if (stopping) {
       return;
     }
+    activeController = new AbortController();
     try {
       const currentConfig = await readConfig(paths);
       state = await pollWithNotifications({
         config: currentConfig,
         paths,
-        env
+        env,
+        signal: activeController.signal
       });
       state = await markWorkerState(paths, state, true, startedAt);
     } catch (error) {
-      state = {
-        ...state,
-        updatedAt: new Date().toISOString(),
-        worker: {
-          running: true,
-          pid: process.pid,
-          startedAt
-        },
-        lastError: error.message
-      };
-      await writeJsonAtomic(paths.statePath, state);
+      if (error.name !== "AbortError") {
+        state = {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          worker: {
+            running: true,
+            pid: process.pid,
+            startedAt
+          },
+          lastError: error.message
+        };
+        await writeJsonAtomic(paths.statePath, state);
+      }
+    } finally {
+      activeController = null;
     }
     completedCycles += 1;
     if (cycles > 0 && completedCycles >= cycles) {
       stopping = true;
       state = await markWorkerState(paths, state, false, startedAt);
-      server.close(() => process.exit(0));
+      server.close(() => resolveServerClosed());
       return;
     }
-    timer = setTimeout(tick, intervalMs);
+    if (!stopping) {
+      timer = setTimeout(() => {
+        currentTick = tick();
+      }, intervalMs);
+      timer.unref?.();
+    }
   };
-  await tick();
-  await new Promise(resolve => server.once("close", resolve));
+  currentTick = tick();
+  await serverClosed;
 }
