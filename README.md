@@ -1,9 +1,9 @@
 # BiliRecorder
 
-`bili-rec` is a Windows-first, headless Bilibili live recorder. The first
-implementation slice provides configuration, target registration, offline room
-monitoring, state inspection, and logs. Recording and finalization are built on
-later tickets.
+`bili-rec` is a Windows-first, headless Bilibili live recorder. The current
+implementation provides configuration, target registration, room monitoring,
+persisted live sessions, and MPEG-TS fragment capture. Final MP4 publication
+and Windows auto-start are built on later tickets.
 
 ## Requirements
 
@@ -34,9 +34,23 @@ bili-rec status
 bili-rec logs tail --lines 50
 ```
 
-`run --once` polls every configured target once. `run` keeps polling every 15
-seconds and stops with `Ctrl+C`. This stage only reports whether a room is
-offline; it does not create recording files.
+`run --once` polls every configured target once. For a live target it waits for
+one recording connection to end, then returns. `run` keeps polling every 15
+seconds and stops with `Ctrl+C`; connection failures use a capped
+2/5/15/30/60-second retry delay.
+
+Live connections write MPEG-TS fragments below:
+
+```text
+D:\直播录制\.work\<session-id>\
+  manifest.json
+  state.json
+  fragments\000001.ts
+```
+
+The session identity is the canonical room id plus Bilibili `live_time`.
+Reconnecting with the same identity appends a new fragment. A new `live_time`
+keeps the old workspace for finalization and starts a new session.
 
 ## Data locations
 
@@ -46,7 +60,9 @@ offline; it does not create recording files.
   `D:\直播录制`
 
 Tests override both paths with `BILI_REC_DATA_DIR` and
-`BILI_REC_OUTPUT_ROOT`. They never read or modify the user's real config.
+`BILI_REC_OUTPUT_ROOT`. Tests also inject a local Bilibili API fixture, a
+deterministic clock, and an FFmpeg command through
+`BILI_REC_FFMPEG_COMMAND`; they never read or modify the user's real config.
 
 ## Exit codes
 

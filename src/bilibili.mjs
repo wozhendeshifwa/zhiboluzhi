@@ -111,3 +111,23 @@ export async function getRoomStatus(target, env = process.env) {
     env
   );
 }
+
+export async function getRoomPlayInfo(target, env = process.env) {
+  const apiBase = env.BILI_REC_API_BASE || DEFAULT_API_BASE;
+  return fetchJson(
+    apiBase,
+    "/xlive/web-room/v2/index/getRoomPlayInfo",
+    {
+      room_id: target.canonicalRoomId,
+      protocol: "0,1",
+      format: "0,1,2",
+      codec: "0,1",
+      qn: "10000",
+      platform: "web",
+      ptype: "8",
+      dolby: "5",
+      panorama: "1"
+    },
+    env
+  );
+}
