@@ -14,6 +14,7 @@ import {
 import {
   ensureSession,
   findActiveSession,
+  findAttentionSession,
   handleOfflineSession,
   normalizeLiveTime,
   saveSession
@@ -95,6 +96,27 @@ async function processTarget({
             sessionState: manifest.state,
             fragmentCount: manifest.fragments.length
           }),
+          logFailure
+        };
+      }
+      const attention = await findAttentionSession(
+        paths.outputRoot,
+        target.canonicalRoomId
+      );
+      if (attention) {
+        return {
+          state: targetState(
+            target,
+            attention.manifest.state,
+            room,
+            {
+              now,
+              sessionId: attention.manifest.sessionId,
+              sessionState: attention.manifest.state,
+              fragmentCount: attention.manifest.fragments.length,
+              lastError: attention.manifest.lastError || null
+            }
+          ),
           logFailure
         };
       }

@@ -84,19 +84,38 @@ export function runProcess(
       : [command];
     const child = spawn(executable, [...prefix, ...args], {
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"]
     });
     let stdout = "";
     let stderr = "";
     let aborted = false;
     let abortReason = null;
+    let forceKillTimer = null;
 
     const onAbort = () => {
       aborted = true;
       abortReason = signal.reason;
-      child.kill();
+      if (child.stdin.writable) {
+        child.stdin.write("q\n");
+      } else {
+        child.kill();
+      }
+      forceKillTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill();
+        }
+      }, 2000);
+      forceKillTimer.unref?.();
+    };
+    const cleanup = () => {
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+    child.stdin.on("error", () => {});
     child.stdout.on("data", chunk => {
       if (captureStdout) {
         stdout += chunk;
@@ -109,11 +128,11 @@ export function runProcess(
       }
     });
     child.on("error", error => {
-      signal?.removeEventListener("abort", onAbort);
+      cleanup();
       reject(error);
     });
     child.on("exit", code => {
-      signal?.removeEventListener("abort", onAbort);
+      cleanup();
       resolve({
         code: code ?? -1,
         stdout,
