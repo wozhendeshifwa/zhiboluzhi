@@ -12,7 +12,11 @@ import {
   recordingStopLine,
   sessionBytes
 } from "./disk.mjs";
-import { commandFromValue, runProcess } from "./process-runner.mjs";
+import {
+  commandFromValue,
+  resolveExecutable,
+  runProcess
+} from "./process-runner.mjs";
 import { listSessions, saveSession } from "./session.mjs";
 
 const FINALIZE_ATTEMPTS = 2;
@@ -27,15 +31,25 @@ const RECOVERABLE_STATES = new Set([
   "reencode_required"
 ]);
 
-function ffmpegCommand(env) {
-  return commandFromValue(
-    env.BILI_REC_FFMPEG_COMMAND,
-    env.BILI_REC_FFMPEG_PATH || "ffmpeg"
-  );
+async function ffmpegCommand(env) {
+  if (env.BILI_REC_FFMPEG_COMMAND) {
+    return commandFromValue(env.BILI_REC_FFMPEG_COMMAND);
+  }
+  return [
+    (await resolveExecutable(
+      env.BILI_REC_FFMPEG_PATH || "ffmpeg.exe",
+      env
+    )) || env.BILI_REC_FFMPEG_PATH || "ffmpeg"
+  ];
 }
 
-function ffprobeCommand(env) {
-  return env.BILI_REC_FFPROBE_PATH || "ffprobe";
+async function ffprobeCommand(env) {
+  return (
+    (await resolveExecutable(
+      env.BILI_REC_FFPROBE_PATH || "ffprobe.exe",
+      env
+    )) || env.BILI_REC_FFPROBE_PATH || "ffprobe"
+  );
 }
 
 function concatEscape(filename) {
@@ -43,7 +57,7 @@ function concatEscape(filename) {
 }
 
 async function probe(env, filename) {
-  const result = await runProcess(ffprobeCommand(env), [
+  const result = await runProcess(await ffprobeCommand(env), [
     "-v",
     "error",
     "-show_format",
@@ -59,7 +73,7 @@ async function probe(env, filename) {
 }
 
 async function remux(env, concatFile, candidate) {
-  const result = await runProcess(ffmpegCommand(env), [
+  const result = await runProcess(await ffmpegCommand(env), [
     "-hide_banner",
     "-nostdin",
     "-loglevel",
@@ -87,7 +101,7 @@ async function remux(env, concatFile, candidate) {
 }
 
 async function reencode(env, concatFile, candidate) {
-  const result = await runProcess(ffmpegCommand(env), [
+  const result = await runProcess(await ffmpegCommand(env), [
     "-hide_banner",
     "-nostdin",
     "-loglevel",
@@ -161,7 +175,7 @@ async function validate(env, filename, requireAudio = true) {
     throw new Error(`成品时长无效: ${media.format?.duration}`);
   }
   const decode = await runProcess(
-    ffmpegCommand(env),
+    await ffmpegCommand(env),
     [
       "-hide_banner",
       "-nostdin",

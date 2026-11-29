@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { access, readdir } from "node:fs/promises";
+import path from "node:path";
 
 export function commandFromValue(value, fallback = "ffmpeg") {
   if (!value) {
@@ -9,6 +11,51 @@ export function commandFromValue(value, fallback = "ffmpeg") {
     throw new Error("命令必须是 JSON 字符串数组");
   }
   return parsed.map(String);
+}
+
+async function canExecute(filename) {
+  return access(filename).then(
+    () => true,
+    () => false
+  );
+}
+
+async function findFile(root, basename, depth = 5) {
+  if (depth < 0) {
+    return null;
+  }
+  for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+    const child = path.join(root, entry.name);
+    if (entry.isFile() && entry.name.toLowerCase() === basename.toLowerCase()) {
+      return child;
+    }
+    if (entry.isDirectory()) {
+      const found = await findFile(child, basename, depth - 1);
+      if (found) {
+        return found;
+      }
+    }
+  }
+  return null;
+}
+
+export async function resolveExecutable(command, env = process.env) {
+  if (path.isAbsolute(command) && (await canExecute(command))) {
+    return command;
+  }
+  const located = await runProcess("where.exe", [command], {
+    captureStdout: true
+  }).catch(() => null);
+  if (located?.code === 0) {
+    const filename = located.stdout.split(/\r?\n/).find(Boolean);
+    if (filename) {
+      return filename.trim();
+    }
+  }
+  const localAppData =
+    env.LOCALAPPDATA || path.join(process.env.USERPROFILE || "", "AppData", "Local");
+  const packages = path.join(localAppData, "Microsoft", "WinGet", "Packages");
+  return findFile(packages, path.basename(command), 6);
 }
 
 export function runProcess(

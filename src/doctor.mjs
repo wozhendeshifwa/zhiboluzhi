@@ -5,21 +5,10 @@ import { getWorkerStatus } from "./control.mjs";
 import { checkNewRecordingAdmission } from "./disk.mjs";
 import { commandFromValue } from "./process-runner.mjs";
 import { getStartupStatus } from "./windows.mjs";
-import { runProcess } from "./process-runner.mjs";
+import { resolveExecutable } from "./process-runner.mjs";
 
 async function commandExists(command) {
-  if (await fileExists(command)) {
-    return true;
-  }
-  if (path.isAbsolute(command)) {
-    return false;
-  }
-  const result = await runProcess("where.exe", [command], {
-    captureStdout: false
-  })
-    .then(child => child.code === 0)
-    .catch(() => false);
-  return result;
+  return Boolean(await resolveExecutable(command));
 }
 
 function check(name, ok, detail) {

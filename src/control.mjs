@@ -120,7 +120,7 @@ export async function getWorkerStatus({ env, paths }) {
     const response = await sendControl("status", {
       env,
       paths,
-      timeoutMs: 750
+      timeoutMs: 2000
     });
     return { available: true, response };
   } catch (error) {
