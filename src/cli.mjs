@@ -224,7 +224,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     if (argv.includes("--once")) {
       const state = await pollWithNotifications({ config, paths, env });
       process.stdout.write(JSON.stringify(state, null, 2) + "\n");
-      return state.targets.some(target => target.phase === "error") ? 1 : 0;
+      return state.targets.some(target =>
+        ["error", "finalize_failed"].includes(target.phase) ||
+        target.lastFinalization?.state === "finalize_failed"
+      )
+        ? 1
+        : 0;
     }
     process.stdout.write("监听已启动（Ctrl+C 停止）\n");
     let stopped = false;

@@ -15,6 +15,7 @@ async function runCli(args, { dataDir, outputDir, env = {} }) {
         ...process.env,
         BILI_REC_DATA_DIR: dataDir,
         BILI_REC_OUTPUT_ROOT: outputDir,
+        BILI_REC_DISK_FIXTURE_BYTES: String(200 * 1024 ** 3),
         ...env
       },
       windowsHide: true,

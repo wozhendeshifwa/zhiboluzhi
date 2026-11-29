@@ -16,7 +16,8 @@ const ACTIVE_STATES = new Set([
   "recording",
   "reconnecting",
   "awaiting_reconnect",
-  "interrupted"
+  "interrupted",
+  "disk_paused"
 ]);
 const DEGRADED_RECOVERY_MS = 5 * 60 * 1000;
 const OFFLINE_WINDOW_MS = 30 * 60 * 1000;
@@ -212,6 +213,35 @@ async function activeSessions(outputRoot, canonicalRoomId) {
 
 export async function findActiveSession(outputRoot, canonicalRoomId) {
   return (await activeSessions(outputRoot, canonicalRoomId))[0] || null;
+}
+
+export function isActiveState(state) {
+  return ACTIVE_STATES.has(state);
+}
+
+export async function listSessions(outputRoot) {
+  const workRoot = path.join(outputRoot, ".work");
+  let names;
+  try {
+    names = await readdir(workRoot);
+  } catch {
+    return [];
+  }
+  const sessions = [];
+  for (const name of names) {
+    const paths = await sessionPaths(outputRoot, name);
+    try {
+      const manifest = JSON.parse(await readFile(paths.manifestPath, "utf8"));
+      sessions.push({ manifest, paths });
+    } catch {
+      // Incomplete workspaces remain untouched for diagnosis.
+    }
+  }
+  return sessions.sort(
+    (left, right) =>
+      Date.parse(right.manifest.sourceLiveTime) -
+      Date.parse(left.manifest.sourceLiveTime)
+  );
 }
 
 function canRecoverDegraded(manifest, now) {

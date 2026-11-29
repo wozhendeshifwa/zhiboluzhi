@@ -33,6 +33,7 @@ async function runCli(args, environment, extraEnv = {}) {
         ...process.env,
         BILI_REC_DATA_DIR: environment.dataDir,
         BILI_REC_OUTPUT_ROOT: environment.outputDir,
+        BILI_REC_DISK_FIXTURE_BYTES: String(200 * 1024 ** 3),
         BILI_REC_FFMPEG_COMMAND: JSON.stringify([
           process.execPath,
           fakeFfmpegPath
@@ -62,6 +63,7 @@ function spawnCli(args, environment, extraEnv = {}) {
       ...process.env,
       BILI_REC_DATA_DIR: environment.dataDir,
       BILI_REC_OUTPUT_ROOT: environment.outputDir,
+      BILI_REC_DISK_FIXTURE_BYTES: String(200 * 1024 ** 3),
       ...extraEnv
     },
     windowsHide: true,
@@ -321,11 +323,11 @@ test("same live time appends to one session and a new live time starts another",
           BILI_REC_NOW: "2026-11-29T21:01:00+08:00"
         })
       ).code,
-      0
+      1
     );
     manifests = await readManifests(environment);
     assert.equal(manifests.length, 2);
-    assert.equal(manifests[0].state, "finalizing");
+    assert.equal(manifests[0].state, "finalize_failed");
     assert.equal(manifests[1].sourceLiveTime, "2026-11-29T21:00:00+08:00");
     assert.equal(manifests[1].fragments.length, 1);
     assert.notEqual(
@@ -337,7 +339,7 @@ test("same live time appends to one session and a new live time starts another",
   }
 });
 
-test("offline room keeps the session for 30 minutes then starts finalizing", async () => {
+test("offline room keeps the session for 30 minutes then finalizes it", async () => {
   const environment = await isolatedEnvironment();
   const fixture = await startLiveFixture();
   const apiEnv = {
@@ -372,12 +374,12 @@ test("offline room keeps the session for 30 minutes then starts finalizing", asy
           BILI_REC_NOW: "2026-11-29T20:40:00+08:00"
         })
       ).code,
-      0
+      1
     );
     status = JSON.parse(
       await readFile(path.join(environment.dataDir, "state.json"), "utf8")
     );
-    assert.equal(status.targets[0].phase, "finalizing");
+    assert.equal(status.targets[0].phase, "finalize_failed");
   } finally {
     await fixture.close();
   }
@@ -417,11 +419,11 @@ test("missing live time only resumes within five minutes and records degraded id
           BILI_REC_NOW: "2026-11-29T22:10:00+08:00"
         })
       ).code,
-      0
+      1
     );
     manifests = await readManifests(environment);
     assert.equal(manifests.length, 2);
-    assert.equal(manifests[0].state, "finalizing");
+    assert.equal(manifests[0].state, "finalize_failed");
     assert.equal(manifests[1].identityDegraded, true);
   } finally {
     await fixture.close();
@@ -451,7 +453,7 @@ test("two sessions in the same minute reserve distinct output paths", async () =
           BILI_REC_NOW: "2026-11-29T20:02:00+08:00"
         })
       ).code,
-      0
+      1
     );
 
     const manifests = await readManifests(environment);

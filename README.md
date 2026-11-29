@@ -3,8 +3,8 @@
 `bili-rec` is a Windows-first, headless Bilibili live recorder. The current
 implementation provides configuration, target registration, room monitoring,
 background process control, logs, startup integration and live notifications.
-persisted live sessions, and MPEG-TS fragment capture. Final MP4 publication
-is built on a later ticket.
+It records persisted live sessions as MPEG-TS fragments and publishes one
+validated MP4 per continuous Bilibili live session.
 
 ## Requirements
 
@@ -83,6 +83,20 @@ The session identity is the canonical room id plus Bilibili `live_time`.
 Reconnecting with the same identity appends a new fragment. A new `live_time`
 keeps the old workspace for finalization and starts a new session.
 
+Finalization concatenates the fragments with stream copy when their media
+parameters match, writes a candidate MP4, checks the container and streams,
+fully decodes it, then atomically publishes it to:
+
+```text
+D:\直播录制\<主播名>\<YYYY-MM-DD>\<HH-mm>_<直播标题>.mp4
+```
+
+Finalized files are never deleted automatically. Failed fragments, manifests,
+state and attempt logs remain under `.work` for diagnosis. A session uses a
+10 GiB filesystem reserve and a 44 GiB admission budget; recording is stopped
+in a controlled way before free space reaches the session's dynamic safety
+line.
+
 ## Data locations
 
 - Configuration, state, logs, and backups:
@@ -102,6 +116,10 @@ deterministic clock, and an FFmpeg command through
 | `0` | Success or idempotent no-op |
 | `1` | Internal or external API error |
 | `2` | Invalid arguments or configuration |
+| `3` | Worker is not running or is unreachable |
+| `4` | `doctor` found an unhealthy dependency or runtime |
+| `5` | Windows startup integration failed |
+| `6` | Worker control operation timed out |
 
 ## Development
 

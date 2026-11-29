@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { stat, statfs } from "node:fs/promises";
 import path from "node:path";
 import { getRoomStatus } from "./bilibili.mjs";
 import { fileExists, readConfig } from "./config.mjs";
 import { getWorkerStatus } from "./control.mjs";
+import { checkNewRecordingAdmission } from "./disk.mjs";
 import { getStartupStatus } from "./windows.mjs";
 
 async function commandExists(command) {
@@ -80,20 +80,19 @@ export async function runDoctor({ env, paths }) {
     checks.push(check("network", false, "没有目标可检查"));
   }
 
-  const root = path.parse(paths.outputRoot).root;
-  const diskTarget = (await fileExists(paths.outputRoot))
-    ? paths.outputRoot
-    : root;
   try {
-    const info = await stat(diskTarget);
-    const filesystem = await statfs(diskTarget);
-    const availableBytes = Number(filesystem.bavail) * Number(filesystem.bsize);
-    const availableGiB = availableBytes / 1024 ** 3;
+    const admission = await checkNewRecordingAdmission({
+      outputRoot: paths.outputRoot,
+      newSessionCount: config?.targets?.length || 1,
+      env
+    });
+    const availableGiB = admission.availableBytes / 1024 ** 3;
+    const requiredGiB = admission.requiredBytes / 1024 ** 3;
     checks.push(
       check(
         "disk",
-        info.isDirectory() && availableGiB >= 10,
-        `输出根可用：${paths.outputRoot}，剩余 ${availableGiB.toFixed(1)} GiB`
+        admission.allowed,
+        `输出根：${paths.outputRoot}，剩余 ${availableGiB.toFixed(1)} GiB，需 ${requiredGiB.toFixed(1)} GiB`
       )
     );
   } catch (error) {
