@@ -18,6 +18,12 @@ const ACTIVE_STATES = new Set([
   "interrupted",
   "disk_paused"
 ]);
+const ATTENTION_STATES = new Set([
+  "finalize_failed",
+  "preserved_no_space",
+  "reencode_required",
+  "cleanup_pending"
+]);
 const DEGRADED_RECOVERY_MS = 5 * 60 * 1000;
 const OFFLINE_WINDOW_MS = 30 * 60 * 1000;
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -228,6 +234,16 @@ export async function listSessions(outputRoot) {
     (left, right) =>
       Date.parse(right.manifest.sourceLiveTime) -
       Date.parse(left.manifest.sourceLiveTime)
+  );
+}
+
+export async function findAttentionSession(outputRoot, canonicalRoomId) {
+  return (
+    (await listSessions(outputRoot)).find(
+      session =>
+        session.manifest.canonicalRoomId === canonicalRoomId &&
+        ATTENTION_STATES.has(session.manifest.state)
+    ) || null
   );
 }
 

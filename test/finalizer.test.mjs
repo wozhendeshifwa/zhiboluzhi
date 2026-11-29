@@ -541,6 +541,21 @@ test("a corrupt fragment fails twice and retains all recovery material", async (
     assert.ok(manifest.lastError);
     await access(workspace.workDir, fsConstants.F_OK);
     await assert.rejects(access(manifest.reservedOutputPath));
+
+    const observedAgain = await runCli(["run", "--once"], environment, {
+      ...apiEnv,
+      BILI_REC_NOW: "2026-11-29T20:41:00+08:00"
+    });
+    assert.equal(observedAgain.code, 1, observedAgain.stderr);
+    const repeatedStatus = JSON.parse(
+      await readFile(path.join(environment.dataDir, "state.json"), "utf8")
+    );
+    assert.equal(repeatedStatus.targets[0].phase, "finalize_failed");
+    assert.equal(
+      JSON.parse(await readFile(workspace.manifestPath, "utf8"))
+        .finalizeAttempts,
+      2
+    );
   } finally {
     await fixture.close();
   }

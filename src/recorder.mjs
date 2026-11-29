@@ -111,7 +111,6 @@ export async function recordOneFragment({
 
   const args = [
     "-hide_banner",
-    "-nostdin",
     "-loglevel",
     "warning",
     "-rw_timeout",
