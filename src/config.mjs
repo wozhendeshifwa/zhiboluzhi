@@ -33,6 +33,7 @@ export function resolveRuntimePaths(env = process.env) {
     statePath: path.join(dataDir, "state.json"),
     backupDir: path.join(dataDir, "config-backups"),
     logDir: path.join(dataDir, "logs"),
+    notificationStatePath: path.join(dataDir, "notifications.json"),
     outputRoot: env.BILI_REC_OUTPUT_ROOT || "D:\\直播录制"
   };
 }

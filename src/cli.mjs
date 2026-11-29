@@ -18,7 +18,24 @@ import {
   MAX_TARGETS
 } from "./config.mjs";
 import { tailLog } from "./logger.mjs";
-import { pollOnce } from "./monitor.mjs";
+import {
+  getWorkerStatus,
+  runWorker,
+  sendControl,
+  startWorker,
+  stopWorker
+} from "./control.mjs";
+import {
+  getStartupStatus,
+  installStartup,
+  uninstallStartup,
+  WindowsIntegrationError
+} from "./windows.mjs";
+import {
+  pollWithNotifications,
+  sendTestNotification
+} from "./notifications.mjs";
+import { runDoctor } from "./doctor.mjs";
 
 class CliError extends Error {
   constructor(message, exitCode = 2) {
@@ -36,6 +53,70 @@ function optionValue(argv, name) {
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const [command, subcommand, actionArg] = argv;
   const paths = resolveRuntimePaths(env);
+
+  if (command === "__worker") {
+    await runWorker({ env, paths });
+    return 0;
+  }
+
+  if (command === "start") {
+    const result = await startWorker({ env, paths });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "stop") {
+    const result = await stopWorker({ env, paths });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "restart") {
+    await stopWorker({ env, paths });
+    const result = await startWorker({ env, paths });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "reload") {
+    const result = await sendControl("reload", {
+      env,
+      paths,
+      timeoutMs: 5000
+    });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "install-startup") {
+    const result = await installStartup({ env, paths });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "startup-status") {
+    const result = await getStartupStatus({ env, paths });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "uninstall-startup") {
+    const result = await uninstallStartup({ env, paths });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "notify" && subcommand === "test") {
+    const result = await sendTestNotification({ env, paths });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  }
+
+  if (command === "doctor") {
+    const result = await runDoctor({ env, paths });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 4;
+  }
 
   if (command === "init") {
     const result = await initializeConfig(paths);
@@ -139,7 +220,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       throw new CliError("没有直播目标；请先运行 target add");
     }
     if (argv.includes("--once")) {
-      const state = await pollOnce({ config, paths, env });
+      const state = await pollWithNotifications({ config, paths, env });
       process.stdout.write(JSON.stringify(state, null, 2) + "\n");
       return state.targets.some(target => target.phase === "error") ? 1 : 0;
     }
@@ -155,7 +236,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
     while (!stopped) {
-      const state = await pollOnce({ config, paths, env });
+      const state = await pollWithNotifications({ config, paths, env });
       if (process.stdout.isTTY) {
         process.stdout.write(
           state.targets
@@ -172,7 +253,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   if (command === "status") {
     const config = await readConfig(paths);
-    const state = (await fileExists(paths.statePath))
+    const workerStatus = await getWorkerStatus({ env, paths });
+    const diskState = (await fileExists(paths.statePath))
       ? JSON.parse(await readFile(paths.statePath, "utf8"))
       : {
           version: 1,
@@ -187,6 +269,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
             lastError: null
           })),
           lastError: null
+        };
+    const state = workerStatus.available
+      ? { ...workerStatus.response.state, stale: false }
+      : {
+          ...diskState,
+          stale: true,
+          worker: {
+            ...(diskState.worker || {}),
+            running: false
+          }
         };
     if (argv.includes("--json")) {
       process.stdout.write(JSON.stringify(state, null, 2) + "\n");
@@ -233,6 +325,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       process.exitCode =
         error instanceof ConfigError || error instanceof CliError
           ? error.exitCode || 2
+          : error instanceof WindowsIntegrationError
+            ? error.exitCode || 5
           : error instanceof BilibiliApiError
             ? 1
             : 1;
