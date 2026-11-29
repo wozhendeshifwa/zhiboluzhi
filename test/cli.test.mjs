@@ -327,3 +327,57 @@ test("status reports output volume capacity without a running worker", async () 
     await fixture.close();
   }
 });
+
+test("status overlays an active persisted recording while worker state is stale", async () => {
+  const env = await isolatedEnvironment();
+  const fixture = await startBilibiliFixture();
+  const fixtureEnv = {
+    ...env,
+    env: { BILI_REC_API_BASE: fixture.baseUrl }
+  };
+  try {
+    assert.equal((await runCli(["init"], env)).code, 0);
+    assert.equal(
+      (await runCli(["target", "add", "59907"], fixtureEnv)).code,
+      0
+    );
+    const sessionId = "active-session";
+    const workDir = path.join(env.outputDir, ".work", sessionId);
+    await mkdir(path.join(workDir, "fragments"), { recursive: true });
+    await writeFile(
+      path.join(workDir, "manifest.json"),
+      JSON.stringify({
+        version: 1,
+        sessionId,
+        canonicalRoomId: "4817762",
+        sourceLiveTime: "2026-11-29T22:20:43+08:00",
+        state: "recording",
+        fragments: [
+          {
+            index: 1,
+            path: path.join(workDir, "fragments", "000001.ts"),
+            state: "recording",
+            bytes: 1234,
+            codec: "avc",
+            quality: 250,
+            protocol: "http_stream"
+          }
+        ],
+        lastError: null
+      }),
+      "utf8"
+    );
+    const status = await runCli(["status", "--json"], {
+      ...env,
+      env: { BILI_REC_DISK_FIXTURE_BYTES: String(120 * 1024 ** 3) }
+    });
+    assert.equal(status.code, 0, status.stderr);
+    const target = JSON.parse(status.stdout).targets[0];
+    assert.equal(target.phase, "recording");
+    assert.equal(target.sessionId, sessionId);
+    assert.equal(target.fragmentCount, 1);
+    assert.equal(target.currentFragment.bytes, 1234);
+  } finally {
+    await fixture.close();
+  }
+});

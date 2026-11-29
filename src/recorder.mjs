@@ -1,6 +1,10 @@
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { commandFromValue, runProcess } from "./process-runner.mjs";
+import {
+  commandFromValue,
+  resolveExecutable,
+  runProcess
+} from "./process-runner.mjs";
 import { addFragment, saveSession } from "./session.mjs";
 
 export const RETRY_DELAYS_MS = [2000, 5000, 15000, 30000, 60000];
@@ -27,11 +31,15 @@ export function redactSensitiveText(value) {
     );
 }
 
-function commandFromEnvironment(env) {
-  return commandFromValue(
-    env.BILI_REC_FFMPEG_COMMAND,
-    env.BILI_REC_FFMPEG_PATH || "ffmpeg"
+async function commandFromEnvironment(env) {
+  if (env.BILI_REC_FFMPEG_COMMAND) {
+    return commandFromValue(env.BILI_REC_FFMPEG_COMMAND);
+  }
+  const executable = await resolveExecutable(
+    env.BILI_REC_FFMPEG_PATH || "ffmpeg.exe",
+    env
   );
+  return [executable || env.BILI_REC_FFMPEG_PATH || "ffmpeg"];
 }
 
 function selectPlayInfo(data) {
@@ -90,7 +98,7 @@ export async function recordOneFragment({
   signal
 }) {
   const selected = await choosePlayInfo(playInfo);
-  const command = commandFromEnvironment(env);
+  const command = await commandFromEnvironment(env);
   const fragment = await addFragment(session, now);
   Object.assign(fragment, {
     codec: selected.codec,
