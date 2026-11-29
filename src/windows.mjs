@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileExists, readConfig } from "./config.mjs";
+import { runProcess } from "./process-runner.mjs";
 
 const TASK_NAME = "BiliRecorder\\Autostart";
 const cliModulePath = fileURLToPath(new URL("./cli.mjs", import.meta.url));
@@ -13,25 +13,6 @@ export class WindowsIntegrationError extends Error {
     this.name = "WindowsIntegrationError";
     this.exitCode = exitCode;
   }
-}
-
-function run(executable, args) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, {
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", chunk => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", chunk => {
-      stderr += chunk;
-    });
-    child.on("error", reject);
-    child.on("exit", code => resolve({ code: code ?? -1, stdout, stderr }));
-  });
 }
 
 function fixturePath(env) {
@@ -86,7 +67,7 @@ async function queryScheduledTask() {
     `$task = Get-ScheduledTask -TaskName '${TASK_NAME}'`,
     "$task | Select-Object TaskName,State,@{n='Action';e={$_.Actions | ConvertTo-Json -Compress}},@{n='Trigger';e={$_.Triggers | ConvertTo-Json -Compress}} | ConvertTo-Json -Compress"
   ].join("; ");
-  const result = await run("powershell.exe", [
+  const result = await runProcess("powershell.exe", [
     "-NoProfile",
     "-NonInteractive",
     "-Command",
@@ -103,7 +84,7 @@ async function queryScheduledTask() {
 }
 
 async function installScheduledTask() {
-  const create = await run("schtasks.exe", [
+  const create = await runProcess("schtasks.exe", [
     "/Create",
     "/TN",
     TASK_NAME,
@@ -128,7 +109,7 @@ async function installScheduledTask() {
 }
 
 async function removeScheduledTask() {
-  const result = await run("schtasks.exe", [
+  const result = await runProcess("schtasks.exe", [
     "/Delete",
     "/TN",
     TASK_NAME,
@@ -151,7 +132,7 @@ async function installStartupShortcut(env) {
     "$shortcut.Save()"
   ].join("; ");
   const encoded = Buffer.from(script, "utf16le").toString("base64");
-  const result = await run("powershell.exe", [
+  const result = await runProcess("powershell.exe", [
     "-NoProfile",
     "-NonInteractive",
     "-EncodedCommand",

@@ -335,6 +335,7 @@ test("notify test is distinct from live events and doctor reports actionable hea
     BILI_REC_PIPE_KEY: env.pipeKey,
     BILI_REC_WORKER_INTERVAL_MS: "100",
     BILI_REC_FFMPEG_PATH: process.execPath,
+    BILI_REC_FFPROBE_PATH: process.execPath,
     BILI_REC_WINDOWS_BACKEND: "fixture",
     BILI_REC_WINDOWS_FIXTURE_PATH: startupFixturePath,
     BILI_REC_WINDOWS_TASK_MODE: "scheduled-task",
@@ -378,11 +379,30 @@ test("notify test is distinct from live events and doctor reports actionable hea
       false
     );
     assert.equal(
+      unhealthyJson.checks.find(check => check.name === "ffprobe").ok,
+      true
+    );
+    assert.equal(
       unhealthyJson.checks.find(check => check.name === "worker").ok,
       false
     );
     assert.equal(
       unhealthyJson.checks.find(check => check.name === "startup").ok,
+      false
+    );
+
+    const missingProbe = await runCli(["doctor", "--json"], {
+      ...env,
+      env: {
+        ...healthyEnv,
+        BILI_REC_FFPROBE_PATH: path.join(env.root, "missing-ffprobe.exe")
+      }
+    });
+    assert.equal(missingProbe.code, 4, missingProbe.stderr);
+    assert.equal(
+      JSON.parse(missingProbe.stdout).checks.find(
+        check => check.name === "ffprobe"
+      ).ok,
       false
     );
 

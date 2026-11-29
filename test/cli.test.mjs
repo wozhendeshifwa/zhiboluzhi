@@ -295,3 +295,35 @@ test("config validate rejects secrets", async () => {
   assert.equal(result.code, 2);
   assert.match(result.stderr, /敏感字段|Cookie/i);
 });
+
+test("status reports output volume capacity without a running worker", async () => {
+  const env = await isolatedEnvironment();
+  const fixture = await startBilibiliFixture();
+  const fixtureEnv = {
+    ...env,
+    env: {
+      BILI_REC_API_BASE: fixture.baseUrl,
+      BILI_REC_DISK_FIXTURE_BYTES: String(120 * 1024 ** 3)
+    }
+  };
+  try {
+    assert.equal((await runCli(["init"], env)).code, 0);
+    assert.equal(
+      (await runCli(["target", "add", "59907"], fixtureEnv)).code,
+      0
+    );
+    const status = await runCli(["status", "--json"], {
+      ...env,
+      env: { BILI_REC_DISK_FIXTURE_BYTES: String(120 * 1024 ** 3) }
+    });
+    assert.equal(status.code, 0, status.stderr);
+    const payload = JSON.parse(status.stdout);
+    assert.equal(payload.stale, true);
+    assert.equal(payload.disk.outputRoot, env.outputDir);
+    assert.equal(payload.disk.availableBytes, 120 * 1024 ** 3);
+    assert.equal(payload.disk.availableGiB, 120);
+    assert.equal(payload.disk.safetyReserveBytes, 10 * 1024 ** 3);
+  } finally {
+    await fixture.close();
+  }
+});

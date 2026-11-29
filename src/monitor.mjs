@@ -1,23 +1,20 @@
-import { writeJsonAtomic } from "./config.mjs";
+import { writeJsonAtomic } from "./json-store.mjs";
 import { getRoomPlayInfo, getRoomStatus } from "./bilibili.mjs";
 import { writeLog } from "./logger.mjs";
 import { recordOneFragment } from "./recorder.mjs";
+import { startRecordingWatchdog } from "./recording-watchdog.mjs";
 import {
   finalizePendingSessions,
   finalizeSession
 } from "./finalizer.mjs";
 import {
   checkNewRecordingAdmission,
-  availableDiskBytes,
-  recordingStopLine,
-  sessionBytes,
   withAdmissionLock
 } from "./disk.mjs";
 import {
   ensureSession,
   findActiveSession,
   handleOfflineSession,
-  listSessions,
   normalizeLiveTime,
   saveSession
 } from "./session.mjs";
@@ -172,72 +169,31 @@ async function processTarget({
     await onLiveDetected?.({ target, room, session, now });
     throwIfAborted(signal);
     const playInfo = await getRoomPlayInfo(target, env);
-    const diskController = new AbortController();
-    let diskStop = null;
-    let diskCheckRunning = false;
-    let previousAvailable = await availableDiskBytes(paths.outputRoot, env);
-    let previousCheckAt = Date.now();
-    const diskIntervalMs = Math.max(
-      25,
-      Number(env.BILI_REC_DISK_CHECK_INTERVAL_MS || 30000)
-    );
-    const diskTimer = setInterval(async () => {
-      if (diskCheckRunning) {
-        return;
-      }
-      diskCheckRunning = true;
-      try {
-        const checkedAt = Date.now();
-        const available = await availableDiskBytes(paths.outputRoot, env);
-        const sessions = await listSessions(paths.outputRoot);
-        let largestBytes = await sessionBytes(session.manifest);
-        for (const candidate of sessions) {
-          largestBytes = Math.max(
-            largestBytes,
-            await sessionBytes(candidate.manifest)
-          );
-        }
-        const elapsedSeconds = Math.max(
-          0.001,
-          (checkedAt - previousCheckAt) / 1000
-        );
-        const recentBytesPerSecond = Math.max(
-          0,
-          (previousAvailable - available) / elapsedSeconds
-        );
-        const stopLine = recordingStopLine({
-          largestSessionBytes: largestBytes,
-          recentBytesPerSecond
-        });
-        previousAvailable = available;
-        previousCheckAt = checkedAt;
-        if (available <= stopLine) {
-          diskStop = { available, stopLine, largestBytes };
-          const reason = new Error("recording_stopped_due_to_space");
-          reason.code = "DISK_LOW";
-          diskController.abort(reason);
-        }
-      } finally {
-        diskCheckRunning = false;
-      }
-    }, diskIntervalMs);
-    diskTimer.unref?.();
-    const signals = [signal, diskController.signal].filter(Boolean);
-    const recordingSignal =
-      signals.length === 1 ? signals[0] : AbortSignal.any(signals);
-    const recording = await recordOneFragment({
+    const watchdog = startRecordingWatchdog({
+      target,
       session,
-      playInfo,
+      paths,
       env,
-      now,
-      signal: recordingSignal
-    }).finally(() => {
-      clearInterval(diskTimer);
+      externalSignal: signal
     });
+    let recording;
+    try {
+      recording = await recordOneFragment({
+        session,
+        playInfo,
+        env,
+        now,
+        signal: watchdog.signal
+      });
+    } finally {
+      await watchdog.close();
+    }
     const diskPaused = recording.fragment.state === "interrupted_disk";
     const failed =
       recording.fragment.state !== "captured" && !diskPaused;
     const interrupted = recording.fragment.state === "interrupted";
+    const roomOffline = watchdog.roomChange?.type === "offline";
+    const newSession = watchdog.roomChange?.type === "new_session";
     if (diskPaused) {
       await writeLog(
         paths,
@@ -246,8 +202,8 @@ async function processTarget({
         {
           roomId: target.roomId,
           canonicalRoomId: target.canonicalRoomId,
-          availableBytes: diskStop?.available,
-          stopLineBytes: diskStop?.stopLine
+          availableBytes: watchdog.diskStop?.available,
+          stopLineBytes: watchdog.diskStop?.stopLine
         },
         now
       );
@@ -275,7 +231,11 @@ async function processTarget({
     return {
       state: targetState(
         target,
-        interrupted
+        roomOffline
+          ? "awaiting_reconnect"
+          : newSession
+            ? "finalizing"
+            : interrupted
           ? "stopping"
           : diskPaused
             ? "disk_paused"

@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
 import path from "node:path";
 import { getRoomStatus } from "./bilibili.mjs";
 import { fileExists, readConfig } from "./config.mjs";
 import { getWorkerStatus } from "./control.mjs";
 import { checkNewRecordingAdmission } from "./disk.mjs";
+import { commandFromValue } from "./process-runner.mjs";
 import { getStartupStatus } from "./windows.mjs";
+import { runProcess } from "./process-runner.mjs";
 
 async function commandExists(command) {
   if (await fileExists(command)) {
@@ -13,14 +14,11 @@ async function commandExists(command) {
   if (path.isAbsolute(command)) {
     return false;
   }
-  const result = await new Promise((resolve, reject) => {
-    const child = spawn("where.exe", [command], {
-      windowsHide: true,
-      stdio: ["ignore", "ignore", "ignore"]
-    });
-    child.on("error", reject);
-    child.on("exit", code => resolve(code === 0));
-  }).catch(() => false);
+  const result = await runProcess("where.exe", [command], {
+    captureStdout: false
+  })
+    .then(child => child.code === 0)
+    .catch(() => false);
   return result;
 }
 
@@ -54,12 +52,23 @@ export async function runDoctor({ env, paths }) {
     )
   );
 
-  const ffmpegPath = env.BILI_REC_FFMPEG_PATH || "ffmpeg.exe";
+  const ffmpegCommand = commandFromValue(
+    env.BILI_REC_FFMPEG_COMMAND,
+    env.BILI_REC_FFMPEG_PATH || "ffmpeg.exe"
+  )[0];
+  const ffprobePath = env.BILI_REC_FFPROBE_PATH || "ffprobe.exe";
   checks.push(
     check(
       "ffmpeg",
-      await commandExists(ffmpegPath),
-      ffmpegPath
+      await commandExists(ffmpegCommand),
+      ffmpegCommand
+    )
+  );
+  checks.push(
+    check(
+      "ffprobe",
+      await commandExists(ffprobePath),
+      ffprobePath
     )
   );
 

@@ -5,8 +5,10 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { fileExists, readConfig, writeJsonAtomic } from "./config.mjs";
+import { fileExists, readConfig } from "./config.mjs";
+import { writeJsonAtomic } from "./json-store.mjs";
 import { pollWithNotifications } from "./notifications.mjs";
+import { startWorkerControlServer } from "./worker-control.mjs";
 
 const cliPath = fileURLToPath(new URL("./cli.mjs", import.meta.url));
 
@@ -208,81 +210,22 @@ export async function runWorker({ env, paths }) {
   let activeController = null;
   let currentTick = null;
   let shutdownPromise = null;
-  let resolveServerClosed;
-  const serverClosed = new Promise(resolve => {
-    resolveServerClosed = resolve;
-  });
-
-  const server = net.createServer(socket => {
-    let buffer = "";
-    socket.on("data", chunk => {
-      buffer += chunk;
-      const newline = buffer.indexOf("\n");
-      if (newline < 0) {
-        return;
-      }
-      let message;
-      try {
-        message = JSON.parse(buffer.slice(0, newline));
-      } catch {
-        socket.end(
-          `${JSON.stringify({ ok: false, error: "invalid control message" })}\n`
-        );
-        return;
-      }
-      if (message.token !== token) {
-        socket.end(`${JSON.stringify({ ok: false, error: "control token invalid" })}\n`);
-        return;
-      }
-      if (message.command === "status") {
-        socket.end(`${JSON.stringify({ ok: true, state })}\n`);
-        return;
-      }
-      if (message.command === "reload") {
-        readConfig(paths)
-          .then(configValue => {
-            socket.end(
-              `${JSON.stringify({ ok: true, targets: configValue.targets.length })}\n`
-            );
-          })
-          .catch(error => {
-            socket.end(
-              `${JSON.stringify({ ok: false, error: error.message })}\n`
-            );
-          });
-        return;
-      }
-      if (message.command === "stop") {
-        stopping = true;
-        clearTimeout(timer);
-        activeController?.abort();
-        shutdownPromise ||= (async () => {
-          await currentTick?.catch(() => undefined);
-          const stoppedState = await markWorkerState(
-            paths,
-            state,
-            false,
-            startedAt
-          );
-          state = stoppedState;
-          socket.end(`${JSON.stringify({ ok: true, state })}\n`);
-          server.close(() => resolveServerClosed());
-        })();
-        shutdownPromise.catch(error => {
-          socket.end(
-            `${JSON.stringify({ ok: false, error: error.message })}\n`
-          );
-          server.close(() => resolveServerClosed());
-        });
-        return;
-      }
-      socket.end(`${JSON.stringify({ ok: false, error: "unknown command" })}\n`);
-    });
-  });
-
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(pipePath, resolve);
+  const control = await startWorkerControlServer({
+    pipePath,
+    token,
+    getState: () => state,
+    onReload: async () => (await readConfig(paths)).targets.length,
+    onStop: () => {
+      stopping = true;
+      clearTimeout(timer);
+      activeController?.abort();
+      shutdownPromise ||= (async () => {
+        await currentTick?.catch(() => undefined);
+        state = await markWorkerState(paths, state, false, startedAt);
+        return state;
+      })();
+      return shutdownPromise;
+    }
   });
 
   const intervalMs = Math.max(
@@ -326,7 +269,7 @@ export async function runWorker({ env, paths }) {
     if (cycles > 0 && completedCycles >= cycles) {
       stopping = true;
       state = await markWorkerState(paths, state, false, startedAt);
-      server.close(() => resolveServerClosed());
+      await control.close();
       return;
     }
     if (!stopping) {
@@ -337,5 +280,5 @@ export async function runWorker({ env, paths }) {
     }
   };
   currentTick = tick();
-  await serverClosed;
+  await control.closed;
 }
