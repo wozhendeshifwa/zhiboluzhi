@@ -1,10 +1,14 @@
 {
   "name": "bili-recorder",
-  "version": "0.1.0-prototype",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "bili-rec": "./src/cli.mjs"
+  },
   "scripts": {
-    "prototype:pipeline": "node prototypes/recording-pipeline/verify.mjs"
+    "prototype:pipeline": "node prototypes/recording-pipeline/verify.mjs",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=22"
