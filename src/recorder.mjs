@@ -65,8 +65,8 @@ function selectPlayInfo(data) {
             codec: codecName,
             quality,
             score:
-              protocolRank * 1_000_000_000 +
-              codecRank * 10_000_000 +
+              codecRank * 1_000_000_000 +
+              protocolRank * 10_000_000 +
               formatRank * 100_000 +
               quality
           });
