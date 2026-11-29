@@ -47,6 +47,25 @@ async function startBilibiliFixture() {
   const server = createServer((request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     response.setHeader("Content-Type", "application/json");
+    if (url.pathname === "/room/v1/Room/getRoomInfoOld") {
+      const uid = url.searchParams.get("mid");
+      const roomId = uid === "3546383483144655" ? "1989946165" : null;
+      response.end(
+        JSON.stringify(
+          roomId
+            ? {
+                code: 0,
+                data: {
+                  uid: Number(uid),
+                  roomid: Number(roomId),
+                  url: `https://live.bilibili.com/${roomId}`
+                }
+              }
+            : { code: 0, data: null }
+        )
+      );
+      return;
+    }
     if (url.pathname === "/room/v1/Room/room_init") {
       const input = url.searchParams.get("id");
       const canonical = new Map([
@@ -64,7 +83,12 @@ async function startBilibiliFixture() {
     }
     if (url.pathname === "/room/v1/Room/get_info") {
       const roomId = url.searchParams.get("room_id");
-      const uid = roomId === "4817762" ? "10850097" : `9${roomId}`;
+      const uid =
+        roomId === "4817762"
+          ? "10850097"
+          : roomId === "1989946165"
+            ? "3546383483144655"
+            : `9${roomId}`;
       response.end(
         JSON.stringify({
           code: 0,
@@ -174,6 +198,34 @@ test("target add resolves canonical room, rejects duplicates, and enforces two t
     const third = await runCli(["target", "add", "60001"], fixtureEnv);
     assert.equal(third.code, 2);
     assert.match(third.stderr, /最多|两个/);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("target add resolves a Bilibili space homepage", async () => {
+  const env = await isolatedEnvironment();
+  const fixture = await startBilibiliFixture();
+  const fixtureEnv = {
+    ...env,
+    env: { BILI_REC_API_BASE: fixture.baseUrl }
+  };
+  try {
+    assert.equal((await runCli(["init"], env)).code, 0);
+    const added = await runCli(
+      [
+        "target",
+        "add",
+        "https://space.bilibili.com/3546383483144655?spm_id_from=333.337.0.0"
+      ],
+      fixtureEnv
+    );
+    assert.equal(added.code, 0, added.stderr);
+    const target = JSON.parse(added.stdout).target;
+    assert.equal(target.uid, "3546383483144655");
+    assert.equal(target.roomId, "1989946165");
+    assert.equal(target.canonicalRoomId, "1989946165");
+    assert.equal(target.name, "fixture-3546383483144655");
   } finally {
     await fixture.close();
   }

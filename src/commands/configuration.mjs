@@ -26,7 +26,9 @@ export async function validateConfigCommand({ paths }) {
 export async function targetAddCommand({ argv, env, paths }) {
   const targetInput = argv[2];
   if (!targetInput) {
-    throw new CliError("用法: bili-rec target add <room-id-or-url>");
+    throw new CliError(
+      "用法: bili-rec target add <room-id-live-url-or-space-url>"
+    );
   }
   const config = await readConfig(paths);
   if (config.targets.length >= MAX_TARGETS) {

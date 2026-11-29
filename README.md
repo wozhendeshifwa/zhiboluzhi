@@ -42,6 +42,10 @@ bili-rec stop
 `run --once` polls every configured target once. `run` keeps polling every 15
 seconds and stops with `Ctrl+C`.
 
+`target add` accepts a numeric room id, a `live.bilibili.com` room URL, or a
+`space.bilibili.com/<uid>` homepage. A homepage is resolved to the user's
+current live room through Bilibili's public API before it is saved.
+
 `start` launches one hidden background worker. `status` communicates with it
 over a current-user Windows named pipe; running it again does not create a
 second worker. `stop` performs an idempotent graceful stop.
