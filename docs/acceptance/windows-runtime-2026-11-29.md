@@ -54,6 +54,7 @@ display even when delivery succeeds.
   and `00:42:10` with `running=true` and `stale=false`.
 - A real room `59907` live notification was delivered during the acceptance
   session; see `issue14-native-live-2026-11-29.md`.
-- An actual sign-out and sign-in was not performed. The startup shortcut launch
-  and single-instance behavior are verified, but Windows login-triggered
-  automatic launch remains a user-assisted check.
+- The user confirmed the human login-startup verification completed on
+  2026-11-30. This acceptance item is user-attributed; the agent's direct
+  observations remain the Startup-folder shortcut launch and single-instance
+  worker behavior above.

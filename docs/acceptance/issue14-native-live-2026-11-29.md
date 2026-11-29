@@ -97,6 +97,6 @@ in commit `22a044f`:
 | Native live discovery, notification, restart | Complete | Observed on 59907; one Toast key; same session resumed after controlled stop |
 | Native final MP4 | Partial, non-blocking feature risk | Real MP4 published and independently decoded after manual valid-prefix recovery; graceful-stop code is regression-tested but was not replayed during another live session |
 | Native lock-screen continuity | Complete | Winlogon event at `00:41:07`; `LogonUI` present; worker PID 16420 remained live and polled from `00:41:40` to `00:42:10` while locked |
-| Native login startup | Waiting for user | Startup-folder shortcut was invoked directly and started one hidden worker; an actual sign-out/sign-in has not been performed |
+| Native login startup | Complete, user-confirmed | User confirmed the human login-startup verification completed on 2026-11-30. This acceptance item is attributed to the user's report; the agent did not independently observe a new login before closure |
 | Merge | Complete | `22a044f` pushed to default branch |
 | Release | Not performed | First-version installer and automatic upgrade are outside this spec |
