@@ -335,25 +335,29 @@ export async function pollOnce({
   for (const result of finalizations) {
     latestFinalization.set(result.canonicalRoomId, result);
   }
-  for (const item of processed) {
-    const result = latestFinalization.get(item.state.canonicalRoomId);
-    if (!result) {
+  for (const targetOutcome of processed) {
+    const finalizationResult = latestFinalization.get(
+      targetOutcome.state.canonicalRoomId
+    );
+    if (!finalizationResult) {
       continue;
     }
-    item.state.lastFinalization = {
-      state: result.state,
-      sessionId: result.sessionId,
-      finalPath: result.finalPath,
-      error: result.error || null
+    targetOutcome.state.lastFinalization = {
+      state: finalizationResult.state,
+      sessionId: finalizationResult.sessionId,
+      finalPath: finalizationResult.finalPath,
+      error: finalizationResult.error || null
     };
     if (
-      ["offline", "awaiting_reconnect", "finalizing"].includes(item.state.phase)
+      ["offline", "awaiting_reconnect", "finalizing"].includes(
+        targetOutcome.state.phase
+      )
     ) {
-      item.state.phase = result.state;
-      item.state.sessionId = result.sessionId;
-      item.state.sessionState = result.state;
-      item.state.finalPath = result.finalPath;
-      item.state.lastError = result.error || null;
+      targetOutcome.state.phase = finalizationResult.state;
+      targetOutcome.state.sessionId = finalizationResult.sessionId;
+      targetOutcome.state.sessionState = finalizationResult.state;
+      targetOutcome.state.finalPath = finalizationResult.finalPath;
+      targetOutcome.state.lastError = finalizationResult.error || null;
     }
   }
   const logFailure = processed.find(item => item.logFailure)?.logFailure;

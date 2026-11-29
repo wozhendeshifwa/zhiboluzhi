@@ -63,6 +63,6 @@ export async function notifyTestCommand({ env, paths }) {
 
 export async function doctorCommand({ env, paths }) {
   const result = await runDoctor({ env, paths });
-  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  printJson(result, true);
   return result.ok ? 0 : 4;
 }

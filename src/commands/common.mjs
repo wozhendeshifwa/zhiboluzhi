@@ -11,6 +11,8 @@ export function optionValue(argv, name) {
   return index >= 0 ? argv[index + 1] : undefined;
 }
 
-export function printJson(value) {
-  process.stdout.write(`${JSON.stringify(value)}\n`);
+export function printJson(value, pretty = false) {
+  process.stdout.write(
+    `${JSON.stringify(value, null, pretty ? 2 : undefined)}\n`
+  );
 }

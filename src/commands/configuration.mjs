@@ -6,16 +6,13 @@ import {
   saveConfig,
   validateConfig
 } from "../config.mjs";
-import { CliError, optionValue } from "./common.mjs";
+import { CliError, optionValue, printJson } from "./common.mjs";
 
 export async function initCommand({ paths }) {
   const result = await initializeConfig(paths);
-  process.stdout.write(
-    `${JSON.stringify(
-      { ok: true, created: result.created, configPath: paths.configPath },
-      null,
-      2
-    )}\n`
+  printJson(
+    { ok: true, created: result.created, configPath: paths.configPath },
+    true
   );
   return 0;
 }
@@ -57,18 +54,14 @@ export async function targetAddCommand({ argv, env, paths }) {
   config.targets.push(resolved);
   validateConfig(config);
   const backupPath = await saveConfig(paths, config);
-  process.stdout.write(
-    `${JSON.stringify({ ok: true, target: resolved, backupPath }, null, 2)}\n`
-  );
+  printJson({ ok: true, target: resolved, backupPath }, true);
   return 0;
 }
 
 export async function targetListCommand({ argv, paths }) {
   const config = await readConfig(paths);
   if (argv.includes("--json")) {
-    process.stdout.write(
-      `${JSON.stringify({ targets: config.targets }, null, 2)}\n`
-    );
+    printJson({ targets: config.targets }, true);
   } else if (config.targets.length === 0) {
     process.stdout.write("没有直播目标\n");
   } else {
@@ -96,9 +89,6 @@ export async function targetRemoveCommand({ argv, paths }) {
   }
   const [removed] = config.targets.splice(index, 1);
   const backupPath = await saveConfig(paths, config);
-  process.stdout.write(
-    `${JSON.stringify({ ok: true, removed, backupPath }, null, 2)}\n`
-  );
+  printJson({ ok: true, removed, backupPath }, true);
   return 0;
 }
-

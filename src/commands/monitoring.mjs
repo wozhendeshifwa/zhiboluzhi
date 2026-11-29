@@ -3,7 +3,7 @@ import { tailLog } from "../logger.mjs";
 import { pollWithNotifications } from "../notifications.mjs";
 import { retryDelayMs } from "../recorder.mjs";
 import { collectStatus } from "../status.mjs";
-import { CliError, optionValue } from "./common.mjs";
+import { CliError, optionValue, printJson } from "./common.mjs";
 
 export async function runCommand({ argv, env, paths }) {
   const config = await readConfig(paths);
@@ -12,7 +12,7 @@ export async function runCommand({ argv, env, paths }) {
   }
   if (argv.includes("--once")) {
     const state = await pollWithNotifications({ config, paths, env });
-    process.stdout.write(`${JSON.stringify(state, null, 2)}\n`);
+    printJson(state, true);
     return state.targets.some(
       target =>
         ["error", "finalize_failed"].includes(target.phase) ||
@@ -64,7 +64,7 @@ export async function runCommand({ argv, env, paths }) {
 export async function statusCommand({ argv, env, paths }) {
   const state = await collectStatus({ env, paths });
   if (argv.includes("--json")) {
-    process.stdout.write(`${JSON.stringify(state, null, 2)}\n`);
+    printJson(state, true);
   } else {
     for (const target of state.targets) {
       process.stdout.write(
