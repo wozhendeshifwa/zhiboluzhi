@@ -19,6 +19,7 @@ import {
 } from "./config.mjs";
 import { tailLog } from "./logger.mjs";
 import { pollOnce } from "./monitor.mjs";
+import { retryDelayMs } from "./recorder.mjs";
 
 class CliError extends Error {
   constructor(message, exitCode = 2) {
@@ -149,6 +150,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       1000,
       Number(optionValue(argv, "--interval-ms") || 15000)
     );
+    const retryAttempts = new Map();
     const stop = () => {
       stopped = true;
     };
@@ -164,7 +166,17 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         );
       }
       if (!stopped) {
-        await new Promise(resolve => setTimeout(resolve, intervalMs));
+        let delay = intervalMs;
+        for (const target of state.targets) {
+          if (target.phase === "error" || target.phase === "reconnecting") {
+            const attempt = (retryAttempts.get(target.canonicalRoomId) || 0) + 1;
+            retryAttempts.set(target.canonicalRoomId, attempt);
+            delay = Math.min(delay, retryDelayMs(attempt));
+          } else {
+            retryAttempts.delete(target.canonicalRoomId);
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, delay));
       }
     }
     return 0;
