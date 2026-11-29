@@ -307,7 +307,7 @@ export async function finalizeSession({
   env = process.env,
   now = new Date()
 }) {
-  const candidate = path.join(paths.workDir, "output.validating.mp4");
+  const candidate = path.join(paths.workDir, "output.partial.mp4");
   const concatFile = path.join(paths.workDir, "concat.txt");
   const alreadyPublished = await stat(manifest.reservedOutputPath).catch(
     () => null
