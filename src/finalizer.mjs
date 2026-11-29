@@ -167,7 +167,7 @@ function mediaSignature(probe) {
   });
 }
 
-async function validate(env, filename) {
+async function validate(env, filename, requireAudio = true) {
   const media = await probe(env, filename);
   const formatName = String(media.format?.format_name || "");
   if (!formatName.split(",").includes("mp4")) {
@@ -177,7 +177,7 @@ async function validate(env, filename) {
   if (!streams.some(stream => stream.codec_type === "video")) {
     throw new Error("成品没有视频流");
   }
-  if (!streams.some(stream => stream.codec_type === "audio")) {
+  if (requireAudio && !streams.some(stream => stream.codec_type === "audio")) {
     throw new Error("成品没有音频流");
   }
   const duration = Number(media.format?.duration);
@@ -227,6 +227,10 @@ async function publishValidatedCandidate({
   await mkdir(path.dirname(manifest.reservedOutputPath), {
     recursive: true
   });
+  const occupied = await stat(manifest.reservedOutputPath).catch(() => null);
+  if (occupied) {
+    throw new Error(`name_conflict: ${manifest.reservedOutputPath}`);
+  }
   await rename(candidate, manifest.reservedOutputPath);
   manifest.state = "published";
   manifest.finalPath = manifest.reservedOutputPath;
@@ -270,7 +274,14 @@ async function cleanupPublishedSession(manifest, paths, env, now) {
       error: manifest.lastError
     };
   }
-  const evidence = await validate(env, manifest.reservedOutputPath);
+  const requireAudio = Boolean(
+    manifest.validation?.streamTypes?.includes("audio")
+  );
+  const evidence = await validate(
+    env,
+    manifest.reservedOutputPath,
+    requireAudio
+  );
   manifest.state = "published";
   manifest.finalPath = manifest.reservedOutputPath;
   manifest.publishedAt ||= now.toISOString();
@@ -337,8 +348,12 @@ export async function finalizeSession({
   if (manifest.state === "verified") {
     const candidateInfo = await stat(candidate).catch(() => null);
     if (candidateInfo?.size) {
-      const evidence = await validate(env, candidate);
-      return publishValidatedCandidate({
+      const evidence = await validate(
+        env,
+        candidate,
+        Boolean(manifest.validation?.streamTypes?.includes("audio"))
+      );
+      return await publishValidatedCandidate({
         manifest,
         paths,
         candidate,
@@ -366,10 +381,14 @@ export async function finalizeSession({
       if (fragments.length === 0) {
         throw new Error("没有可收尾的录像片段");
       }
-      const signatures = new Set();
+      const probes = [];
       for (const filename of fragments) {
-        signatures.add(mediaSignature(await probe(env, filename)));
+        probes.push(await probe(env, filename));
       }
+      const signatures = new Set(probes.map(mediaSignature));
+      const requireAudio = probes.some(media =>
+        (media.streams || []).some(stream => stream.codec_type === "audio")
+      );
       const requiresEncoding = signatures.size > 1;
       if (requiresEncoding) {
         const requiredBytes = reencodeRequiredBytes(totalBytes);
@@ -405,8 +424,8 @@ export async function finalizeSession({
 
       manifest.state = "validating";
       await saveSession(manifest, paths);
-      const evidence = await validate(env, candidate);
-      return publishValidatedCandidate({
+      const evidence = await validate(env, candidate, requireAudio);
+      return await publishValidatedCandidate({
         manifest,
         paths,
         candidate,

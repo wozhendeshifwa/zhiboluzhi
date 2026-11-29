@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { createReadStream } from "node:fs";
 import {
   access,
+  mkdir,
   mkdtemp,
   readFile,
   readdir,
@@ -15,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { finalizeSession } from "../src/finalizer.mjs";
 
 const cliPath = path.resolve("src/cli.mjs");
 const ffmpegPath = process.env.FFMPEG_PATH || "ffmpeg";
@@ -185,6 +187,31 @@ async function generateIncompatibleTs(filename) {
     "mpeg2video",
     "-c:a",
     "mp2",
+    "-f",
+    "mpegts",
+    "-y",
+    filename
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+}
+
+async function generateVideoOnlyTs(filename) {
+  const result = await run(ffmpegPath, [
+    "-hide_banner",
+    "-loglevel",
+    "warning",
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=size=320x180:rate=30",
+    "-t",
+    "2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-pix_fmt",
+    "yuv420p",
     "-f",
     "mpegts",
     "-y",
@@ -376,6 +403,98 @@ test("a finalizing session publishes one validated MP4 and removes its workspace
   } finally {
     await fixture.close();
   }
+});
+
+test("a video-only source publishes without inventing an audio stream", async () => {
+  const environment = await isolatedEnvironment();
+  const workDir = path.join(environment.outputDir, ".work", "video-only");
+  const fragmentsDir = path.join(workDir, "fragments");
+  const fragment = path.join(fragmentsDir, "000001.ts");
+  const reservedOutputPath = path.join(
+    environment.outputDir,
+    "独夫之心",
+    "2026-11-29",
+    "20-00_video-only.mp4"
+  );
+  await mkdir(fragmentsDir, { recursive: true });
+  await generateVideoOnlyTs(fragment);
+  const manifest = {
+    version: 1,
+    sessionId: "video-only",
+    canonicalRoomId: "4817762",
+    sourceLiveTime: "2026-11-29T20:00:00+08:00",
+    reservedOutputPath,
+    state: "finalizing",
+    finalizeAttempts: 0,
+    fragments: [{ path: fragment, state: "captured", bytes: 1 }]
+  };
+  const result = await finalizeSession({
+    manifest,
+    paths: {
+      workDir,
+      manifestPath: path.join(workDir, "manifest.json"),
+      statePath: path.join(workDir, "state.json"),
+      fragmentsDir
+    },
+    env: {
+      ...process.env,
+      BILI_REC_FFMPEG_COMMAND: JSON.stringify([ffmpegPath]),
+      BILI_REC_FFPROBE_PATH: ffprobePath,
+      BILI_REC_DISK_FIXTURE_BYTES: String(200 * GIB)
+    }
+  });
+  assert.equal(result.state, "published");
+  const probe = await readProbe(reservedOutputPath);
+  const streamTypes = probe.streams.map(stream => stream.codec_type);
+  assert.ok(streamTypes.includes("video"));
+  assert.ok(!streamTypes.includes("audio"));
+});
+
+test("final publication never overwrites an occupied reserved path", async () => {
+  const environment = await isolatedEnvironment();
+  const workDir = path.join(environment.outputDir, ".work", "occupied");
+  const fragmentsDir = path.join(workDir, "fragments");
+  const fragment = path.join(fragmentsDir, "000001.ts");
+  const reservedOutputPath = path.join(
+    environment.outputDir,
+    "独夫之心",
+    "2026-11-29",
+    "20-00_occupied.mp4"
+  );
+  await mkdir(fragmentsDir, { recursive: true });
+  await mkdir(path.dirname(reservedOutputPath), { recursive: true });
+  await writeFile(reservedOutputPath, "existing user file", "utf8");
+  await generateSource(fragment);
+  const manifest = {
+    version: 1,
+    sessionId: "occupied",
+    canonicalRoomId: "4817762",
+    sourceLiveTime: "2026-11-29T20:00:00+08:00",
+    reservedOutputPath,
+    state: "finalizing",
+    finalizeAttempts: 0,
+    fragments: [{ path: fragment, state: "captured", bytes: 1 }]
+  };
+  const result = await finalizeSession({
+    manifest,
+    paths: {
+      workDir,
+      manifestPath: path.join(workDir, "manifest.json"),
+      statePath: path.join(workDir, "state.json"),
+      fragmentsDir
+    },
+    env: {
+      ...process.env,
+      BILI_REC_FFMPEG_COMMAND: JSON.stringify([ffmpegPath]),
+      BILI_REC_FFPROBE_PATH: ffprobePath,
+      BILI_REC_DISK_FIXTURE_BYTES: String(200 * GIB)
+    }
+  });
+  assert.equal(result.state, "finalize_failed");
+  assert.match(result.error, /name_conflict/);
+  assert.equal(await readFile(reservedOutputPath, "utf8"), "existing user file");
+  await access(fragment, fsConstants.R_OK);
+  await access(path.join(workDir, "output.validating.mp4"), fsConstants.R_OK);
 });
 
 test("a corrupt fragment fails twice and retains all recovery material", async () => {
