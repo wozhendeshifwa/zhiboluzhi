@@ -41,9 +41,62 @@ The worker later reported the current fragment as AVC, `quality=250`,
 `http_stream`, and showed its live byte size and the output volume's free
 space.
 
-## Pending
+## Finalization and recovery
 
-- Wait for the live stream to end.
-- Wait through the configured offline reconnect window.
-- Verify automatic finalization, one MP4, audio/video duration, full decode,
-  publication, cleanup, and no overwrite of unrelated files.
+- The target was observed offline at `23:48:38 +08:00`. The configured
+  30-minute reconnect window ended at `00:18:38`, when the worker entered
+  `remuxing`; it entered `validating` at `00:18:58`.
+- Both lossless attempts produced a structurally valid MP4, but strict decode
+  found one corrupt H.264 B frame in fragment 23 at source time `499.234`.
+  The worker correctly entered `finalize_failed` and retained the original
+  fragments, manifest, logs, and invalid candidates.
+- A separate decode proved fragment 24 clean. Recovery kept fragment 23's
+  original file and copied its valid prefix through the preceding complete
+  keyframe at `497.400`, omitting 2.032 seconds at the interrupted boundary.
+  The recovered candidate was then remuxed with fragment 24 and fully
+  revalidated before atomic publication.
+- The initial `ffmpeg ENOENT` failures had already lost the first 5 minutes
+  28 seconds of this live session. Later WinGet discovery fixed production
+  lookup for the rest of the run. The final file therefore starts later than
+  the platform live time; this incident is not represented as complete
+  capture.
+
+## Published MP4
+
+- Source session: `20261129T222043-4817762-f865f5726754`
+- Published path:
+  `D:\直播录制\独夫之心\2026-11-29\22-20_观选9合1.mp4`
+- Size: `907832511` bytes
+- SHA-256:
+  `6E7BD5B40DF0DCC915F638CF6F5A1997044F59F4E10CD05D8D25344BD312722B`
+- Container duration: `4914.388667` seconds.
+- Video: H.264, 1280x720, duration `4914.330667` seconds.
+- Audio: AAC, 48 kHz stereo, duration `4914.323500` seconds.
+- Independent post-publication full decode exited `0` with empty stderr.
+- The session workspace was removed after publication. No pre-existing
+  unrelated output was overwritten.
+
+## Follow-up fixes
+
+The real run exposed two product issues. They were fixed on the default branch
+in commit `22a044f`:
+
+- Controlled stop now sends FFmpeg's `q` command and force-kills only after a
+  two-second grace period. A real FFmpeg regression abort produced an MPEG-TS
+  file with a fully decodable tail.
+- Persistent `finalize_failed`, `preserved_no_space`, `reencode_required`, and
+  `cleanup_pending` workspaces now remain visible in `status` without retrying
+  finalization on every polling cycle.
+
+## Status
+
+| Layer | Status | Evidence |
+|---|---|---|
+| Implementation | Complete | Default branch `22a044f` |
+| Automation | Complete | `npm test`: 40/40; pipeline prototype passed |
+| Native live discovery, notification, restart | Complete | Observed on 59907; one Toast key; same session resumed after controlled stop |
+| Native final MP4 | Partial, non-blocking feature risk | Real MP4 published and independently decoded after manual valid-prefix recovery; graceful-stop code is regression-tested but was not replayed during another live session |
+| Native lock-screen continuity | Complete | Winlogon event at `00:41:07`; `LogonUI` present; worker PID 16420 remained live and polled from `00:41:40` to `00:42:10` while locked |
+| Native login startup | Waiting for user | Startup-folder shortcut was invoked directly and started one hidden worker; an actual sign-out/sign-in has not been performed |
+| Merge | Complete | `22a044f` pushed to default branch |
+| Release | Not performed | First-version installer and automatic upgrade are outside this spec |

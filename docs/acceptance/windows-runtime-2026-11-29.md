@@ -44,10 +44,16 @@ This confirms delivery to the interactive Windows session. Visual capture of
 the transient toast was not obtained, and Focus Assist could suppress banner
 display even when delivery succeeds.
 
-## Remaining native checks
+## Later native checks
 
-- Sign out and sign back in to confirm the startup shortcut launches exactly
-  one hidden worker.
-- Lock the desktop and confirm worker/recording continuity; this requires a
-  human in the loop because the agent cannot unlock the user's secure desktop.
-- Trigger a real live notification for room `59907` once it is online.
+- The Startup-folder shortcut was invoked directly at `00:40:09 +08:00`.
+  It launched exactly one hidden worker (PID 16420); a second `start`
+  returned `alreadyRunning=true` with the same PID.
+- The desktop was locked at `00:41:07` using `LockWorkStation`; Windows
+  `LogonUI` remained present while the worker reported polling at `00:41:40`
+  and `00:42:10` with `running=true` and `stale=false`.
+- A real room `59907` live notification was delivered during the acceptance
+  session; see `issue14-native-live-2026-11-29.md`.
+- An actual sign-out and sign-in was not performed. The startup shortcut launch
+  and single-instance behavior are verified, but Windows login-triggered
+  automatic launch remains a user-assisted check.
