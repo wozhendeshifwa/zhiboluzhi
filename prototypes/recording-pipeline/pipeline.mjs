@@ -72,7 +72,7 @@ export async function writeJsonAtomic(filename, value) {
   await rename(temporary, filename);
 }
 
-export async function recordHttpFlv({
+export async function recordHttpStream({
   ffmpegPath,
   url,
   output,
@@ -107,7 +107,7 @@ export async function recordHttpFlv({
     "-c",
     "copy",
     "-f",
-    "flv",
+    "mpegts",
     "-y",
     output
   ];

@@ -5,7 +5,9 @@ the real Bilibili room is live:
 
 1. Generate two deterministic H.264/AAC FLV streams with FFmpeg.
 2. Serve each stream over local HTTP.
-3. Record both targets concurrently with FFmpeg stream copy.
+3. Record both targets concurrently with FFmpeg stream copy into MPEG-TS
+   fragments, which are safer than partially written MP4 files if the process
+   exits unexpectedly.
 4. Simulate one reconnect per session by recording a second fragment.
 5. Merge each session without re-encoding and remux to MP4.
 6. Verify container, streams, duration and a full decode pass.

@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   finalizeSession,
-  recordHttpFlv,
+  recordHttpStream,
   remuxSegments,
   resolveExecutable,
   runProcess,
@@ -162,22 +162,22 @@ async function main() {
     const sessionA = path.join(sessions, "room-a");
     const sessionB = path.join(sessions, "room-b");
     const fragmentsA = [
-      path.join(sessionA, "fragments", "000001.flv"),
-      path.join(sessionA, "fragments", "000002.flv")
+      path.join(sessionA, "fragments", "000001.ts"),
+      path.join(sessionA, "fragments", "000002.ts")
     ];
     const fragmentsB = [
-      path.join(sessionB, "fragments", "000001.flv"),
-      path.join(sessionB, "fragments", "000002.flv")
+      path.join(sessionB, "fragments", "000001.ts"),
+      path.join(sessionB, "fragments", "000002.ts")
     ];
 
     await Promise.all([
-      recordHttpFlv({
+      recordHttpStream({
         ffmpegPath,
         url: `${origin}/a1.flv`,
         output: fragmentsA[0],
         reconnectAtEof: false
       }),
-      recordHttpFlv({
+      recordHttpStream({
         ffmpegPath,
         url: `${origin}/b1.flv`,
         output: fragmentsB[0],
@@ -185,13 +185,13 @@ async function main() {
       })
     ]);
     await Promise.all([
-      recordHttpFlv({
+      recordHttpStream({
         ffmpegPath,
         url: `${origin}/a2.flv`,
         output: fragmentsA[1],
         reconnectAtEof: false
       }),
-      recordHttpFlv({
+      recordHttpStream({
         ffmpegPath,
         url: `${origin}/b2.flv`,
         output: fragmentsB[1],
@@ -245,7 +245,7 @@ async function main() {
     );
 
     const corruptDir = path.join(sessions, "corrupt");
-    const corruptFragment = path.join(corruptDir, "fragments", "000001.flv");
+    const corruptFragment = path.join(corruptDir, "fragments", "000001.ts");
     await mkdir(path.dirname(corruptFragment), { recursive: true });
     await writeFile(corruptFragment, Buffer.from("not an flv"));
     let failedAsExpected = false;
