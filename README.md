@@ -87,8 +87,8 @@ Reconnecting with the same identity appends a new fragment. A new `live_time`
 keeps the old workspace for finalization and starts a new session.
 
 Finalization concatenates the fragments with stream copy when their media
-parameters match, writes a candidate MP4, checks the container and streams,
-fully decodes it, then atomically publishes it to:
+parameters match, writes an `output.partial.mp4` candidate, checks the
+container and streams, fully decodes it, then atomically publishes it to:
 
 ```text
 D:\直播录制\<主播名>\<YYYY-MM-DD>\<HH-mm>_<直播标题>.mp4

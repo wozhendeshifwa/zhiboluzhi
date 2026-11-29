@@ -17,10 +17,17 @@ import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { finalizeSession } from "../src/finalizer.mjs";
+import { resolveExecutable } from "../src/process-runner.mjs";
 
 const cliPath = path.resolve("src/cli.mjs");
-const ffmpegPath = process.env.FFMPEG_PATH || "ffmpeg";
-const ffprobePath = process.env.FFPROBE_PATH || "ffprobe";
+const ffmpegPath =
+  process.env.FFMPEG_PATH ||
+  (await resolveExecutable("ffmpeg.exe")) ||
+  "ffmpeg";
+const ffprobePath =
+  process.env.FFPROBE_PATH ||
+  (await resolveExecutable("ffprobe.exe")) ||
+  "ffprobe";
 const slowFfmpegPath = path.resolve("test-support/fake-ffmpeg-slow.mjs");
 const GIB = 1024 ** 3;
 
@@ -494,7 +501,7 @@ test("final publication never overwrites an occupied reserved path", async () =>
   assert.match(result.error, /name_conflict/);
   assert.equal(await readFile(reservedOutputPath, "utf8"), "existing user file");
   await access(fragment, fsConstants.R_OK);
-  await access(path.join(workDir, "output.validating.mp4"), fsConstants.R_OK);
+  await access(path.join(workDir, "output.partial.mp4"), fsConstants.R_OK);
 });
 
 test("a corrupt fragment fails twice and retains all recovery material", async () => {
@@ -726,7 +733,7 @@ test("a verified candidate resumes publication after a pre-publish crash", async
     assert.equal(recorded.code, 0, recorded.stderr);
 
     const workspace = await sessionWorkspace(environment);
-    const candidate = path.join(workspace.workDir, "output.validating.mp4");
+    const candidate = path.join(workspace.workDir, "output.partial.mp4");
     const prepared = await run(ffmpegPath, [
       "-hide_banner",
       "-loglevel",
