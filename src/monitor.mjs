@@ -3,9 +3,22 @@ import { getRoomPlayInfo, getRoomStatus } from "./bilibili.mjs";
 import { writeLog } from "./logger.mjs";
 import { recordOneFragment } from "./recorder.mjs";
 import {
+  finalizePendingSessions,
+  finalizeSession
+} from "./finalizer.mjs";
+import {
+  checkNewRecordingAdmission,
+  availableDiskBytes,
+  recordingStopLine,
+  sessionBytes,
+  withAdmissionLock
+} from "./disk.mjs";
+import {
   ensureSession,
   findActiveSession,
   handleOfflineSession,
+  listSessions,
+  normalizeLiveTime,
   saveSession
 } from "./session.mjs";
 
@@ -60,6 +73,24 @@ async function processTarget({
       );
       if (active) {
         const manifest = await handleOfflineSession(active, now);
+        if (manifest.state === "finalizing") {
+          const finalized = await finalizeSession({
+            manifest,
+            paths: active.paths,
+            env
+          });
+          return {
+            state: targetState(target, finalized.state, room, {
+              now,
+              sessionId: finalized.sessionId,
+              sessionState: finalized.state,
+              finalPath: finalized.finalPath,
+              fragmentCount: manifest.fragments.length,
+              lastError: finalized.error || null
+            }),
+            logFailure
+          };
+        }
         return {
           state: targetState(target, manifest.state, room, {
             now,
@@ -89,24 +120,138 @@ async function processTarget({
       };
     }
 
-    const session = await ensureSession({
-      outputRoot: paths.outputRoot,
-      target,
-      room,
-      now
+    const activeBefore = await findActiveSession(
+      paths.outputRoot,
+      target.canonicalRoomId
+    );
+    const incomingLiveTime = normalizeLiveTime(room.live_time, now);
+    const startsNewSession =
+      !activeBefore ||
+      activeBefore.manifest.sourceLiveTime !== incomingLiveTime;
+    const admitted = await withAdmissionLock(async () => {
+      const admission = await checkNewRecordingAdmission({
+        outputRoot: paths.outputRoot,
+        includeNewSession: startsNewSession,
+        env
+      });
+      if (!admission.allowed) {
+        return { admission, session: null };
+      }
+      return {
+        admission,
+        session: await ensureSession({
+          outputRoot: paths.outputRoot,
+          target,
+          room,
+          now
+        })
+      };
     });
+    if (!admitted.session) {
+      await writeLog(
+        paths,
+        "warn",
+        "blocked_no_space",
+        {
+          roomId: target.roomId,
+          canonicalRoomId: target.canonicalRoomId,
+          availableBytes: admitted.admission.availableBytes,
+          requiredBytes: admitted.admission.requiredBytes
+        },
+        now
+      );
+      return {
+        state: targetState(target, "blocked_no_space", room, {
+          now,
+          lastError: "blocked_no_space"
+        }),
+        logFailure
+      };
+    }
+    const session = admitted.session;
     await onLiveDetected?.({ target, room, session, now });
     throwIfAborted(signal);
     const playInfo = await getRoomPlayInfo(target, env);
+    const diskController = new AbortController();
+    let diskStop = null;
+    let diskCheckRunning = false;
+    let previousAvailable = await availableDiskBytes(paths.outputRoot, env);
+    let previousCheckAt = Date.now();
+    const diskIntervalMs = Math.max(
+      25,
+      Number(env.BILI_REC_DISK_CHECK_INTERVAL_MS || 30000)
+    );
+    const diskTimer = setInterval(async () => {
+      if (diskCheckRunning) {
+        return;
+      }
+      diskCheckRunning = true;
+      try {
+        const checkedAt = Date.now();
+        const available = await availableDiskBytes(paths.outputRoot, env);
+        const sessions = await listSessions(paths.outputRoot);
+        let largestBytes = await sessionBytes(session.manifest);
+        for (const candidate of sessions) {
+          largestBytes = Math.max(
+            largestBytes,
+            await sessionBytes(candidate.manifest)
+          );
+        }
+        const elapsedSeconds = Math.max(
+          0.001,
+          (checkedAt - previousCheckAt) / 1000
+        );
+        const recentBytesPerSecond = Math.max(
+          0,
+          (previousAvailable - available) / elapsedSeconds
+        );
+        const stopLine = recordingStopLine({
+          largestSessionBytes: largestBytes,
+          recentBytesPerSecond
+        });
+        previousAvailable = available;
+        previousCheckAt = checkedAt;
+        if (available <= stopLine) {
+          diskStop = { available, stopLine, largestBytes };
+          const reason = new Error("recording_stopped_due_to_space");
+          reason.code = "DISK_LOW";
+          diskController.abort(reason);
+        }
+      } finally {
+        diskCheckRunning = false;
+      }
+    }, diskIntervalMs);
+    diskTimer.unref?.();
+    const signals = [signal, diskController.signal].filter(Boolean);
+    const recordingSignal =
+      signals.length === 1 ? signals[0] : AbortSignal.any(signals);
     const recording = await recordOneFragment({
       session,
       playInfo,
       env,
       now,
-      signal
+      signal: recordingSignal
+    }).finally(() => {
+      clearInterval(diskTimer);
     });
-    const failed = recording.fragment.state !== "captured";
+    const diskPaused = recording.fragment.state === "interrupted_disk";
+    const failed =
+      recording.fragment.state !== "captured" && !diskPaused;
     const interrupted = recording.fragment.state === "interrupted";
+    if (diskPaused) {
+      await writeLog(
+        paths,
+        "warn",
+        "recording_stopped_due_to_space",
+        {
+          roomId: target.roomId,
+          canonicalRoomId: target.canonicalRoomId,
+          availableBytes: diskStop?.available,
+          stopLineBytes: diskStop?.stopLine
+        },
+        now
+      );
+    }
     const logResult = await writeLog(
       paths,
       failed ? "error" : "info",
@@ -130,7 +275,13 @@ async function processTarget({
     return {
       state: targetState(
         target,
-        interrupted ? "stopping" : failed ? "error" : "reconnecting",
+        interrupted
+          ? "stopping"
+          : diskPaused
+            ? "disk_paused"
+            : failed
+              ? "error"
+              : "reconnecting",
         room,
         {
           now,
@@ -215,6 +366,36 @@ export async function pollOnce({
       })
     )
   );
+  const finalizations = await finalizePendingSessions({
+    outputRoot: paths.outputRoot,
+    env,
+    now
+  });
+  const latestFinalization = new Map();
+  for (const result of finalizations) {
+    latestFinalization.set(result.canonicalRoomId, result);
+  }
+  for (const item of processed) {
+    const result = latestFinalization.get(item.state.canonicalRoomId);
+    if (!result) {
+      continue;
+    }
+    item.state.lastFinalization = {
+      state: result.state,
+      sessionId: result.sessionId,
+      finalPath: result.finalPath,
+      error: result.error || null
+    };
+    if (
+      ["offline", "awaiting_reconnect", "finalizing"].includes(item.state.phase)
+    ) {
+      item.state.phase = result.state;
+      item.state.sessionId = result.sessionId;
+      item.state.sessionState = result.state;
+      item.state.finalPath = result.finalPath;
+      item.state.lastError = result.error || null;
+    }
+  }
   const logFailure = processed.find(item => item.logFailure)?.logFailure;
   const state = {
     version: 1,

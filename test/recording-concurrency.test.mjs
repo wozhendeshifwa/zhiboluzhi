@@ -180,6 +180,7 @@ test("two live targets record concurrently and one failure does not stop the oth
   const env = {
     BILI_REC_DATA_DIR: path.join(root, "data"),
     BILI_REC_OUTPUT_ROOT: path.join(root, "output"),
+    BILI_REC_DISK_FIXTURE_BYTES: String(200 * 1024 ** 3),
     BILI_REC_FFMPEG_COMMAND: JSON.stringify([
       process.execPath,
       fakeFfmpegPath

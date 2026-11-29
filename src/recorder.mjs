@@ -89,7 +89,12 @@ export async function choosePlayInfo(playInfo) {
 async function runCommand(command, args, { signal } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      resolve({ code: null, stderr: "", aborted: true });
+      resolve({
+        code: null,
+        stderr: "",
+        aborted: true,
+        abortReason: signal.reason
+      });
       return;
     }
     const [executable, ...prefix] = command;
@@ -99,8 +104,10 @@ async function runCommand(command, args, { signal } = {}) {
     });
     let stderr = "";
     let aborted = false;
+    let abortReason = null;
     const onAbort = () => {
       aborted = true;
+      abortReason = signal.reason;
       child.kill();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -113,7 +120,7 @@ async function runCommand(command, args, { signal } = {}) {
     child.on("error", reject);
     child.on("exit", code => {
       signal?.removeEventListener("abort", onAbort);
-      resolve({ code: code ?? -1, stderr, aborted });
+      resolve({ code: code ?? -1, stderr, aborted, abortReason });
     });
   });
 }
@@ -181,15 +188,24 @@ export async function recordOneFragment({
   fragment.bytes = info?.size || 0;
   const endedAt = env.BILI_REC_NOW ? now : new Date();
   fragment.endedAt = endedAt.toISOString();
-  fragment.state = result.aborted
-    ? "interrupted"
-    : result.code === 0 && fragment.bytes > 0
-      ? "captured"
-      : "failed";
+  const diskLow = result.abortReason?.code === "DISK_LOW";
+  fragment.state = diskLow
+    ? "interrupted_disk"
+    : result.aborted
+      ? "interrupted"
+      : result.code === 0 && fragment.bytes > 0
+        ? "captured"
+        : "failed";
   session.manifest.lastLiveObservedAt = fragment.endedAt;
-  session.manifest.state = result.aborted ? "interrupted" : "reconnecting";
+  session.manifest.state = diskLow
+    ? "disk_paused"
+    : result.aborted
+      ? "interrupted"
+      : "reconnecting";
   session.manifest.lastError =
-    fragment.state === "failed"
+    diskLow
+      ? "recording_stopped_due_to_space"
+      : fragment.state === "failed"
       ? `ffmpeg_exit_${result.code}: ${safeStderr.trim().slice(0, 500)}`
       : null;
   await saveSession(session.manifest, session.paths);

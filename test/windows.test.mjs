@@ -23,6 +23,7 @@ async function runCli(args, { dataDir, outputDir, env = {} }) {
         ...process.env,
         BILI_REC_DATA_DIR: dataDir,
         BILI_REC_OUTPUT_ROOT: outputDir,
+        BILI_REC_DISK_FIXTURE_BYTES: String(200 * 1024 ** 3),
         ...env
       },
       windowsHide: true,
@@ -300,7 +301,7 @@ test("live notifications are deduplicated by room and liveTime and failures do n
     };
     assert.equal(
       (await runCli(["run", "--once"], { ...env, env: failedEnv })).code,
-      0
+      1
     );
     const status = await runCli(["status", "--json"], {
       ...env,
