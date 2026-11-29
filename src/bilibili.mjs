@@ -7,24 +7,41 @@ export class BilibiliApiError extends Error {
   }
 }
 
-export function normalizeRoomId(input) {
+function normalizeTargetReference(input) {
   const text = String(input || "").trim();
   if (/^\d+$/.test(text)) {
-    return text;
+    return { roomId: text };
   }
   try {
     const url = new URL(text);
-    if (!["live.bilibili.com", "www.live.bilibili.com"].includes(url.hostname)) {
-      throw new Error("not a Bilibili live URL");
+    if (
+      ["live.bilibili.com", "www.live.bilibili.com"].includes(url.hostname)
+    ) {
+      const match = url.pathname.match(/\/(?:blanc\/)?(\d+)\/?$/);
+      if (match) {
+        return { roomId: match[1] };
+      }
     }
-    const match = url.pathname.match(/\/(?:blanc\/)?(\d+)\/?$/);
-    if (match) {
-      return match[1];
+    if (url.hostname === "space.bilibili.com") {
+      const match = url.pathname.match(/^\/(\d+)(?:\/.*)?$/);
+      if (match) {
+        return { uid: match[1] };
+      }
     }
   } catch {
     // Converted into the consistent validation error below.
   }
-  throw new BilibiliApiError("直播间必须是数字 room id 或 live.bilibili.com 链接");
+  throw new BilibiliApiError(
+    "直播目标必须是数字 room id、live.bilibili.com 链接或 space.bilibili.com 主页"
+  );
+}
+
+export function normalizeRoomId(input) {
+  const reference = normalizeTargetReference(input);
+  if (reference.roomId) {
+    return reference.roomId;
+  }
+  throw new BilibiliApiError("直播间必须是数字 room id 或直播链接");
 }
 
 async function fetchJson(apiBase, pathname, query, env) {
@@ -63,8 +80,21 @@ async function fetchJson(apiBase, pathname, query, env) {
 }
 
 export async function resolveRoom(input, env = process.env, options = {}) {
-  const inputRoomId = normalizeRoomId(input);
+  const reference = normalizeTargetReference(input);
   const apiBase = env.BILI_REC_API_BASE || DEFAULT_API_BASE;
+  let inputRoomId = reference.roomId;
+  if (reference.uid) {
+    const roomInfo = await fetchJson(
+      apiBase,
+      "/room/v1/Room/getRoomInfoOld",
+      { mid: reference.uid },
+      env
+    );
+    if (!roomInfo.roomid) {
+      throw new BilibiliApiError("该 B 站用户没有可解析的直播间");
+    }
+    inputRoomId = String(roomInfo.roomid);
+  }
   const roomInit = await fetchJson(
     apiBase,
     "/room/v1/Room/room_init",
