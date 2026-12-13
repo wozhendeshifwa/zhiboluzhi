@@ -615,7 +615,9 @@ export async function finalizeSession({
   });
 
   // The decision may ask for a fact we have not probed yet. Loop until it
-  // names an action; each round probes exactly one more thing.
+  // names an action; each round probes exactly one more thing. Two rounds is
+  // the most any action needs today (disk, then candidate); the bound only
+  // needs to exceed that, and exists so a future fact cannot spin forever.
   let totalBytes = null;
   let availableBytes = null;
   let candidatePath = null;
