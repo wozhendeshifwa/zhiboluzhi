@@ -66,6 +66,45 @@ export function finalizationSummary(result) {
   };
 }
 
+/**
+ * What 收尾 should do next, given the persisted facts about a 场次.
+ *
+ * This is the whole decision surface of 收尾, and it is deliberately pure: it
+ * receives facts that the caller has already probed and returns a record that
+ * carries everything the executor needs. It touches no disk, reads no
+ * environment, and never inspects `manifest`.
+ *
+ * The rule it replaces read `manifest.state`, three other manifest fields, two
+ * filesystem probes and — for the decode-repair case — the *text* of a
+ * human-facing error message. Splitting it out is what makes each of the
+ * sixteen entry states assertable by constructing one object literal.
+ *
+ * Actions are matched in this order; the first match wins, and that order is
+ * load-bearing because some actions pre-empt others (the disk guard runs
+ * before any state dispatch).
+ */
+export function finalizeDecision(facts) {
+  const { state, validationStreamTypes = null, publishedFileBytes = null } =
+    facts;
+
+  const requireAudio = Boolean(
+    Array.isArray(validationStreamTypes) &&
+      validationStreamTypes.includes("audio")
+  );
+
+  // A 成品 that is already in place only needs its workspace cleaned up. The
+  // `verified` arm covers a crash between the rename and the state write.
+  if (
+    state === "published" ||
+    state === "cleanup_pending" ||
+    (state === "verified" && publishedFileBytes > 0)
+  ) {
+    return { action: "cleanup_published", requireAudio };
+  }
+
+  return { action: "defer" };
+}
+
 function concatEscape(filename) {
   return filename.replaceAll("\\", "/").replaceAll("'", "'\\''");
 }
@@ -398,10 +437,12 @@ export async function finalizeSession({
   const alreadyPublished = await stat(manifest.reservedOutputPath).catch(
     () => null
   );
-  if (
-    ["published", "cleanup_pending"].includes(manifest.state) ||
-    (manifest.state === "verified" && alreadyPublished?.size)
-  ) {
+  const decision = finalizeDecision({
+    state: manifest.state,
+    validationStreamTypes: manifest.validation?.streamTypes || null,
+    publishedFileBytes: alreadyPublished?.size || null
+  });
+  if (decision.action === "cleanup_published") {
     return cleanupPublishedSession(manifest, paths, env, now);
   }
   const totalBytes = await sessionBytes(manifest);
