@@ -24,6 +24,48 @@ const REPAIR_STALE_MS = 2 * 60 * 60 * 1000;
 
 class DecodeValidationError extends Error {}
 
+/**
+ * The single shape of a finalization result.
+ *
+ * Every branch of 收尾 used to spell this object out again, and the copies had
+ * drifted: some carried `evidence`, some carried `error`, some neither, and
+ * three re-stated the state string they had just assigned to the manifest.
+ * Callers therefore had to treat the presence of a field as a signal.
+ *
+ * `evidence` and `error` are included only when the branch actually supplies
+ * them, which reproduces each call site's previous field set exactly.
+ */
+function sessionResult(manifest, { state, finalPath = null, evidence, error }) {
+  const result = {
+    state,
+    sessionId: manifest.sessionId,
+    canonicalRoomId: manifest.canonicalRoomId,
+    finalPath
+  };
+  if (evidence !== undefined) {
+    result.evidence = evidence;
+  }
+  if (error !== undefined) {
+    result.error = error;
+  }
+  return result;
+}
+
+/**
+ * The compact projection a 直播目标 report carries for the last 收尾 attempt.
+ *
+ * Derived from the canonical result rather than re-spelled by the consumer, so
+ * the two shapes cannot drift apart.
+ */
+export function finalizationSummary(result) {
+  return {
+    state: result.state,
+    sessionId: result.sessionId,
+    finalPath: result.finalPath,
+    error: result.error || null
+  };
+}
+
 function concatEscape(filename) {
   return filename.replaceAll("\\", "/").replaceAll("'", "'\\''");
 }
@@ -189,13 +231,10 @@ async function recoverDecodeFailure({
   if (attempts >= 2 || (attempts >= 1 && !resumeInterrupted)) {
     manifest.state = "finalize_failed";
     await saveSession(manifest, paths);
-    return {
+    return sessionResult(manifest, {
       state: manifest.state,
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
-      finalPath: null,
       error: manifest.lastError
-    };
+    });
   }
   const requiredBytes = reencodeRequiredBytes(totalBytes);
   if (availableBytes < requiredBytes) {
@@ -203,13 +242,10 @@ async function recoverDecodeFailure({
     manifest.pendingDecodeRepair = true;
     manifest.lastError = `reencode_required: available=${availableBytes}, required=${requiredBytes}`;
     await saveSession(manifest, paths);
-    return {
+    return sessionResult(manifest, {
       state: manifest.state,
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
-      finalPath: null,
       error: manifest.lastError
-    };
+    });
   }
   const concatFile = path.join(paths.workDir, "concat.txt");
   const repairedCandidate = path.join(paths.workDir, "output.repaired.partial.mp4");
@@ -253,13 +289,10 @@ async function recoverDecodeFailure({
       "utf8"
     );
     await saveSession(manifest, paths);
-    return {
+    return sessionResult(manifest, {
       state: manifest.state,
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
-      finalPath: null,
       error: manifest.lastError
-    };
+    });
   }
 }
 
@@ -288,25 +321,21 @@ async function publishValidatedCandidate({
   await saveSession(manifest, paths);
   try {
     await rm(paths.workDir, { recursive: true, force: true });
-    return {
+    return sessionResult(manifest, {
       state: "published",
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
       finalPath: manifest.finalPath,
       evidence
-    };
+    });
   } catch (error) {
     manifest.state = "cleanup_pending";
     manifest.lastError = error.message;
     await saveSession(manifest, paths);
-    return {
+    return sessionResult(manifest, {
       state: "cleanup_pending",
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
       finalPath: manifest.finalPath,
       evidence,
       error: error.message
-    };
+    });
   }
 }
 
@@ -316,13 +345,11 @@ async function cleanupPublishedSession(manifest, paths, env, now) {
     manifest.state = "cleanup_pending";
     manifest.lastError = "published_file_missing";
     await saveSession(manifest, paths);
-    return {
+    return sessionResult(manifest, {
       state: "cleanup_pending",
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
       finalPath: manifest.reservedOutputPath,
       error: manifest.lastError
-    };
+    });
   }
   const requireAudio = Boolean(
     manifest.validation?.streamTypes?.includes("audio")
@@ -339,25 +366,21 @@ async function cleanupPublishedSession(manifest, paths, env, now) {
   await saveSession(manifest, paths);
   try {
     await rm(paths.workDir, { recursive: true, force: true });
-    return {
+    return sessionResult(manifest, {
       state: "published",
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
       finalPath: manifest.finalPath,
       evidence
-    };
+    });
   } catch (error) {
     manifest.state = "cleanup_pending";
     manifest.lastError = error.message;
     await saveSession(manifest, paths);
-    return {
+    return sessionResult(manifest, {
       state: "cleanup_pending",
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
       finalPath: manifest.finalPath,
       evidence,
       error: error.message
-    };
+    });
   }
 }
 
@@ -390,13 +413,10 @@ export async function finalizeSession({
     manifest.state = "preserved_no_space";
     manifest.lastError = `preserved_no_space: available=${availableBytes}, required=${stopLine}`;
     await saveSession(manifest, paths);
-    return {
+    return sessionResult(manifest, {
       state: "preserved_no_space",
-      sessionId: manifest.sessionId,
-      canonicalRoomId: manifest.canonicalRoomId,
-      finalPath: null,
       error: manifest.lastError
-    };
+    });
   }
   if (
     (manifest.state === "finalize_failed" &&
@@ -464,13 +484,10 @@ export async function finalizeSession({
           manifest.state = "reencode_required";
           manifest.lastError = `reencode_required: available=${availableBytes}, required=${requiredBytes}`;
           await saveSession(manifest, paths);
-          return {
+          return sessionResult(manifest, {
             state: "reencode_required",
-            sessionId: manifest.sessionId,
-            canonicalRoomId: manifest.canonicalRoomId,
-            finalPath: null,
             error: manifest.lastError
-          };
+          });
         }
         if ((manifest.reencodeAttempts || 0) >= 1) {
           throw new Error("编码后备机会已用尽");
@@ -520,13 +537,10 @@ export async function finalizeSession({
 
   manifest.state = "finalize_failed";
   await saveSession(manifest, paths);
-  return {
+  return sessionResult(manifest, {
     state: "finalize_failed",
-    sessionId: manifest.sessionId,
-    canonicalRoomId: manifest.canonicalRoomId,
-    finalPath: null,
     error: manifest.lastError
-  };
+  });
 }
 
 export async function finalizePendingSessions({

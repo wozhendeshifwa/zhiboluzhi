@@ -4,6 +4,7 @@ import { writeLog } from "./logger.mjs";
 import { recordOneFragment } from "./recorder.mjs";
 import { startRecordingWatchdog } from "./recording-watchdog.mjs";
 import {
+  finalizationSummary,
   finalizePendingSessions,
   finalizeSession
 } from "./finalizer.mjs";
@@ -367,12 +368,9 @@ export async function pollOnce({
     if (!finalizationResult) {
       continue;
     }
-    targetOutcome.state.lastFinalization = {
-      state: finalizationResult.state,
-      sessionId: finalizationResult.sessionId,
-      finalPath: finalizationResult.finalPath,
-      error: finalizationResult.error || null
-    };
+    targetOutcome.state.lastFinalization = finalizationSummary(
+      finalizationResult
+    );
     if (
       ["offline", "awaiting_reconnect", "finalizing"].includes(
         targetOutcome.state.phase
