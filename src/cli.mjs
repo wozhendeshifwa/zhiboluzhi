@@ -18,6 +18,7 @@ import {
 } from "./commands/monitoring.mjs";
 import {
   doctorCommand,
+  ensureCommand,
   installStartupCommand,
   notifyTestCommand,
   reloadCommand,
@@ -28,14 +29,17 @@ import {
   uninstallStartupCommand,
   workerCommand
 } from "./commands/worker.mjs";
-import { ConfigError } from "./config.mjs";
+import {
+  ConfigError,
+  resolveRuntimePaths
+} from "./config.mjs";
 import { ControlError } from "./control.mjs";
-import { createRuntimeContext } from "./runtime.mjs";
 import { WindowsIntegrationError } from "./windows.mjs";
 
 const handlers = {
   "__worker": workerCommand,
   start: startCommand,
+  ensure: ensureCommand,
   stop: stopCommand,
   restart: restartCommand,
   reload: reloadCommand,
@@ -57,7 +61,7 @@ const handlers = {
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const [command, subcommand] = argv;
-  const runtime = createRuntimeContext(env);
+  const runtime = { env, paths: resolveRuntimePaths(env) };
   const route =
     ["target", "logs", "notify", "config"].includes(command)
       ? `${command}:${subcommand}`

@@ -334,7 +334,9 @@ export async function pollOnce({
   env = process.env,
   now = nowFromEnvironment(env),
   signal,
-  onLiveDetected
+  onLiveDetected,
+  persistState = true,
+  finalizationTargetId = null
 }) {
   const processed = await Promise.all(
     config.targets.map(target =>
@@ -351,7 +353,8 @@ export async function pollOnce({
   const finalizations = await finalizePendingSessions({
     outputRoot: paths.outputRoot,
     env,
-    now
+    now,
+    canonicalRoomId: finalizationTargetId
   });
   const latestFinalization = new Map();
   for (const result of finalizations) {
@@ -394,6 +397,8 @@ export async function pollOnce({
     targets: processed.map(item => item.state),
     lastError: logFailure ? `log_write_failed: ${logFailure}` : null
   };
-  await writeJsonAtomic(paths.statePath, state);
+  if (persistState) {
+    await writeJsonAtomic(paths.statePath, state);
+  }
   return state;
 }

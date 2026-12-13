@@ -167,7 +167,9 @@ export async function pollWithNotifications(options) {
   const state = await pollOnce({ ...options, onLiveDetected });
   if (notificationFailure) {
     const failedState = { ...state, lastError: notificationFailure };
-    await writeJsonAtomic(options.paths.statePath, failedState);
+    if (options.persistState !== false) {
+      await writeJsonAtomic(options.paths.statePath, failedState);
+    }
     return failedState;
   }
   if (String(state.lastError || "").startsWith("notification_failed:")) {

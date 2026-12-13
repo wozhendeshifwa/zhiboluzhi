@@ -1,6 +1,6 @@
 import { readFile, stat, statfs } from "node:fs/promises";
 import path from "node:path";
-import { isActiveState, listSessions } from "./session.mjs";
+import { listSessions } from "./session.mjs";
 
 export const GIB = 1024 ** 3;
 export const SAFETY_RESERVE_BYTES = 10 * GIB;
@@ -51,14 +51,11 @@ export async function checkNewRecordingAdmission({
   env = process.env
 }) {
   const availableBytes = await availableDiskBytes(outputRoot, env);
-  const sessions = await listSessions(outputRoot);
+  const sessions = await listSessions(outputRoot, { role: "active" });
   const requestedSessions =
     newSessionCount ?? (includeNewSession ? 1 : 0);
   let reservations = requestedSessions * SESSION_RESERVATION_BYTES;
   for (const session of sessions) {
-    if (!isActiveState(session.manifest.state)) {
-      continue;
-    }
     const written = await sessionBytes(session.manifest);
     reservations += Math.max(0, SESSION_RESERVATION_BYTES - written);
   }

@@ -249,6 +249,40 @@ test("start is single-instance through a named pipe and stop leaves stale state"
   }
 });
 
+test("ensure restores a crashed worker but respects an explicit stop", async () => {
+  const env = await isolatedEnvironment();
+  const fixture = await startOfflineFixture();
+  const extraEnv = workerEnv(env, fixture);
+  const context = { ...env, env: extraEnv };
+  try {
+    assert.equal((await runCli(["init"], env)).code, 0);
+    assert.equal((await runCli(["target", "add", "59907"], context)).code, 0);
+    const started = await runCli(["start"], context);
+    assert.equal(started.code, 0, started.stderr);
+    const oldPid = JSON.parse(started.stdout).pid;
+    process.kill(oldPid, "SIGKILL");
+    await waitUntil(async () => {
+      const status = await runCli(["status", "--json"], context);
+      return !JSON.parse(status.stdout).worker.running;
+    });
+
+    const restored = await runCli(["ensure"], context);
+    assert.equal(restored.code, 0, restored.stderr);
+    const newPid = JSON.parse(restored.stdout).pid;
+    assert.notEqual(newPid, oldPid);
+    assert.equal(JSON.parse((await runCli(["status", "--json"], context)).stdout).worker.running, true);
+
+    assert.equal((await runCli(["stop"], context)).code, 0);
+    const skipped = await runCli(["ensure"], context);
+    assert.equal(skipped.code, 0, skipped.stderr);
+    assert.equal(JSON.parse(skipped.stdout).skipped, "manual_stop");
+    assert.equal(JSON.parse((await runCli(["status", "--json"], context)).stdout).worker.running, false);
+  } finally {
+    await runCli(["stop"], context).catch(() => undefined);
+    await fixture.close();
+  }
+});
+
 test("live notifications are deduplicated by room and liveTime and failures do not block", async () => {
   const env = await isolatedEnvironment();
   const fixture = await startOfflineFixture();
@@ -461,6 +495,7 @@ test("startup installs through the Windows adapter, reports fallback, and fails 
     });
     assert.equal(installed.code, 0, installed.stderr);
     assert.equal(JSON.parse(installed.stdout).mechanism, "scheduled-task");
+    assert.match(JSON.parse(installed.stdout).command, / ensure$/);
 
     const scheduledStatus = await runCli(["startup-status", "--json"], {
       ...env,

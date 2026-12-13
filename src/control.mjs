@@ -40,6 +40,27 @@ export function controlTokenPath(paths) {
   return path.join(paths.dataDir, "run", "control.token");
 }
 
+function desiredStatePath(paths) {
+  return path.join(paths.dataDir, "run", "desired-state.json");
+}
+
+async function workerShouldRun(paths) {
+  const filename = desiredStatePath(paths);
+  if (!(await fileExists(filename))) {
+    return true;
+  }
+  const state = JSON.parse(await readFile(filename, "utf8"));
+  return state.enabled !== false;
+}
+
+async function setWorkerDesiredState(paths, enabled) {
+  await writeJsonAtomic(desiredStatePath(paths), {
+    version: 1,
+    enabled,
+    updatedAt: new Date().toISOString()
+  });
+}
+
 export async function ensureControlToken(paths) {
   const filename = controlTokenPath(paths);
   if (await fileExists(filename)) {
@@ -131,7 +152,7 @@ export async function getWorkerStatus({ env, paths }) {
   }
 }
 
-export async function startWorker({ env, paths }) {
+async function launchWorker({ env, paths }) {
   const current = await getWorkerStatus({ env, paths });
   if (current.available) {
     return {
@@ -166,7 +187,29 @@ export async function startWorker({ env, paths }) {
   throw new ControlError("worker 启动超时", 6, "CONTROL_TIMEOUT");
 }
 
+export async function startWorker({ env, paths }) {
+  const config = await readConfig(paths);
+  if (!config.targets.length) {
+    throw new ControlError("没有直播目标；请先运行 target add", 2);
+  }
+  await setWorkerDesiredState(paths, true);
+  return launchWorker({ env, paths });
+}
+
+export async function ensureWorker({ env, paths }) {
+  if (!(await workerShouldRun(paths))) {
+    return { running: false, skipped: "manual_stop" };
+  }
+  const result = await launchWorker({ env, paths });
+  if (!(await workerShouldRun(paths))) {
+    await stopWorker({ env, paths });
+    return { running: false, skipped: "manual_stop" };
+  }
+  return result;
+}
+
 export async function stopWorker({ env, paths }) {
+  await setWorkerDesiredState(paths, false);
   try {
     const response = await sendControl("stop", {
       env,
@@ -207,9 +250,19 @@ export async function runWorker({ env, paths }) {
   state = await markWorkerState(paths, state, true, startedAt);
   let stopping = false;
   let timer = null;
-  let activeController = null;
+  const activeTargets = new Map();
+  let stateWrite = Promise.resolve();
   let currentTick = null;
   let shutdownPromise = null;
+  const persist = update => {
+    const pending = stateWrite.catch(() => undefined).then(async () => {
+      state = update(state);
+      await writeJsonAtomic(paths.statePath, state);
+      return state;
+    });
+    stateWrite = pending;
+    return pending;
+  };
   const control = await startWorkerControlServer({
     pipePath,
     token,
@@ -226,9 +279,15 @@ export async function runWorker({ env, paths }) {
     onStop: () => {
       stopping = true;
       clearTimeout(timer);
-      activeController?.abort();
+      for (const active of activeTargets.values()) {
+        active.controller.abort();
+      }
       shutdownPromise ||= (async () => {
         await currentTick?.catch(() => undefined);
+        await Promise.allSettled(
+          [...activeTargets.values()].map(active => active.task)
+        );
+        await stateWrite.catch(() => undefined);
         state = await markWorkerState(paths, state, false, startedAt);
         return state;
       })();
@@ -242,40 +301,79 @@ export async function runWorker({ env, paths }) {
   );
   const cycles = Number(env.BILI_REC_WORKER_CYCLES || 0);
   let completedCycles = 0;
+  const launchTarget = (target, currentConfig) => {
+    const id = target.canonicalRoomId;
+    const controller = new AbortController();
+    const task = (async () => {
+      try {
+        const result = await pollWithNotifications({
+          config: { ...currentConfig, targets: [target] },
+          paths,
+          env,
+          signal: controller.signal,
+          persistState: false,
+          finalizationTargetId: id
+        });
+        await persist(previous => {
+          const targets = (previous.targets || []).filter(
+            item => item.canonicalRoomId !== id
+          );
+          targets.push(result.targets[0]);
+          return {
+            ...previous,
+            updatedAt: new Date().toISOString(),
+            worker: { running: true, pid: process.pid, startedAt },
+            targets,
+            lastError: result.lastError
+          };
+        });
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          await persist(previous => ({
+            ...previous,
+            updatedAt: new Date().toISOString(),
+            worker: { running: true, pid: process.pid, startedAt },
+            lastError: error.message
+          }));
+        }
+      } finally {
+        activeTargets.delete(id);
+      }
+    })();
+    task.catch(() => undefined);
+    activeTargets.set(id, { controller, task });
+  };
   const tick = async () => {
     if (stopping) {
       return;
     }
-    activeController = new AbortController();
     try {
       const currentConfig = await readConfig(paths);
-      state = await pollWithNotifications({
-        config: currentConfig,
-        paths,
-        env,
-        signal: activeController.signal
-      });
-      state = await markWorkerState(paths, state, true, startedAt);
+      if (stopping) {
+        return;
+      }
+      for (const target of currentConfig.targets) {
+        if (!activeTargets.has(target.canonicalRoomId)) {
+          launchTarget(target, currentConfig);
+        }
+      }
     } catch (error) {
       if (error.name !== "AbortError") {
-        state = {
-          ...state,
+        await persist(previous => ({
+          ...previous,
           updatedAt: new Date().toISOString(),
-          worker: {
-            running: true,
-            pid: process.pid,
-            startedAt
-          },
+          worker: { running: true, pid: process.pid, startedAt },
           lastError: error.message
-        };
-        await writeJsonAtomic(paths.statePath, state);
+        }));
       }
-    } finally {
-      activeController = null;
     }
     completedCycles += 1;
     if (cycles > 0 && completedCycles >= cycles) {
+      await Promise.allSettled(
+        [...activeTargets.values()].map(active => active.task)
+      );
       stopping = true;
+      await stateWrite.catch(() => undefined);
       state = await markWorkerState(paths, state, false, startedAt);
       await control.close();
       return;

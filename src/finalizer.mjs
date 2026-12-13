@@ -12,52 +12,24 @@ import {
   recordingStopLine,
   sessionBytes
 } from "./disk.mjs";
-import {
-  commandFromValue,
-  resolveExecutable,
-  runProcess
-} from "./process-runner.mjs";
+import { runProcess } from "./process-runner.mjs";
 import { listSessions, saveSession } from "./session.mjs";
+import {
+  resolveFfmpegCommand,
+  resolveFfprobeCommand
+} from "./toolchain.mjs";
 
 const FINALIZE_ATTEMPTS = 2;
-const RECOVERABLE_STATES = new Set([
-  "finalizing",
-  "remuxing",
-  "validating",
-  "verified",
-  "published",
-  "cleanup_pending",
-  "preserved_no_space",
-  "reencode_required"
-]);
+const REPAIR_STALE_MS = 2 * 60 * 60 * 1000;
 
-async function ffmpegCommand(env) {
-  if (env.BILI_REC_FFMPEG_COMMAND) {
-    return commandFromValue(env.BILI_REC_FFMPEG_COMMAND);
-  }
-  return [
-    (await resolveExecutable(
-      env.BILI_REC_FFMPEG_PATH || "ffmpeg.exe",
-      env
-    )) || env.BILI_REC_FFMPEG_PATH || "ffmpeg"
-  ];
-}
-
-async function ffprobeCommand(env) {
-  return (
-    (await resolveExecutable(
-      env.BILI_REC_FFPROBE_PATH || "ffprobe.exe",
-      env
-    )) || env.BILI_REC_FFPROBE_PATH || "ffprobe"
-  );
-}
+class DecodeValidationError extends Error {}
 
 function concatEscape(filename) {
   return filename.replaceAll("\\", "/").replaceAll("'", "'\\''");
 }
 
 async function probe(env, filename) {
-  const result = await runProcess(await ffprobeCommand(env), [
+  const result = await runProcess(await resolveFfprobeCommand(env), [
     "-v",
     "error",
     "-show_format",
@@ -73,7 +45,7 @@ async function probe(env, filename) {
 }
 
 async function remux(env, concatFile, candidate) {
-  const result = await runProcess(await ffmpegCommand(env), [
+  const result = await runProcess(await resolveFfmpegCommand(env), [
     "-hide_banner",
     "-nostdin",
     "-loglevel",
@@ -101,7 +73,7 @@ async function remux(env, concatFile, candidate) {
 }
 
 async function reencode(env, concatFile, candidate) {
-  const result = await runProcess(await ffmpegCommand(env), [
+  const result = await runProcess(await resolveFfmpegCommand(env), [
     "-hide_banner",
     "-nostdin",
     "-loglevel",
@@ -175,7 +147,7 @@ async function validate(env, filename, requireAudio = true) {
     throw new Error(`成品时长无效: ${media.format?.duration}`);
   }
   const decode = await runProcess(
-    await ffmpegCommand(env),
+    await resolveFfmpegCommand(env),
     [
       "-hide_banner",
       "-nostdin",
@@ -194,13 +166,101 @@ async function validate(env, filename, requireAudio = true) {
     { captureStdout: false }
   );
   if (decode.code !== 0 || decode.stderr.trim()) {
-    throw new Error(`完整解码校验失败: ${decode.stderr.trim()}`);
+    throw new DecodeValidationError(`完整解码校验失败: ${decode.stderr.trim()}`);
   }
   return {
     duration,
     size: Number(media.format.size),
     streamTypes: streams.map(stream => stream.codec_type)
   };
+}
+
+async function recoverDecodeFailure({
+  manifest,
+  paths,
+  env,
+  now,
+  availableBytes,
+  totalBytes,
+  requireAudio,
+  resumeInterrupted = false
+}) {
+  const attempts = manifest.reencodeAttempts || 0;
+  if (attempts >= 2 || (attempts >= 1 && !resumeInterrupted)) {
+    manifest.state = "finalize_failed";
+    await saveSession(manifest, paths);
+    return {
+      state: manifest.state,
+      sessionId: manifest.sessionId,
+      canonicalRoomId: manifest.canonicalRoomId,
+      finalPath: null,
+      error: manifest.lastError
+    };
+  }
+  const requiredBytes = reencodeRequiredBytes(totalBytes);
+  if (availableBytes < requiredBytes) {
+    manifest.state = "reencode_required";
+    manifest.pendingDecodeRepair = true;
+    manifest.lastError = `reencode_required: available=${availableBytes}, required=${requiredBytes}`;
+    await saveSession(manifest, paths);
+    return {
+      state: manifest.state,
+      sessionId: manifest.sessionId,
+      canonicalRoomId: manifest.canonicalRoomId,
+      finalPath: null,
+      error: manifest.lastError
+    };
+  }
+  const concatFile = path.join(paths.workDir, "concat.txt");
+  const repairedCandidate = path.join(paths.workDir, "output.repaired.partial.mp4");
+  try {
+    const fragments = [];
+    for (const fragment of manifest.fragments) {
+      if ((await stat(fragment.path).catch(() => null))?.size > 0) {
+        fragments.push(fragment.path);
+      }
+    }
+    if (!fragments.length) {
+      throw new Error("没有可修复的录像片段");
+    }
+    await writeFile(
+      concatFile,
+      `${fragments.map(filename => `file '${concatEscape(path.resolve(filename))}'`).join("\n")}\n`,
+      "utf8"
+    );
+    manifest.reencodeAttempts = attempts + 1;
+    manifest.state = "repairing";
+    manifest.pendingDecodeRepair = false;
+    manifest.lastError = null;
+    await saveSession(manifest, paths);
+    await reencode(env, concatFile, repairedCandidate);
+    const evidence = await validate(env, repairedCandidate, requireAudio);
+    evidence.recoveryMode = "reencoded_after_decode_error";
+    manifest.lastError = null;
+    return await publishValidatedCandidate({
+      manifest,
+      paths,
+      candidate: repairedCandidate,
+      evidence,
+      now
+    });
+  } catch (error) {
+    manifest.state = "finalize_failed";
+    manifest.lastError = error.message;
+    await writeFile(
+      path.join(paths.workDir, "repair-1.log"),
+      `${error.stack || error.message}\n`,
+      "utf8"
+    );
+    await saveSession(manifest, paths);
+    return {
+      state: manifest.state,
+      sessionId: manifest.sessionId,
+      canonicalRoomId: manifest.canonicalRoomId,
+      finalPath: null,
+      error: manifest.lastError
+    };
+  }
 }
 
 async function publishValidatedCandidate({
@@ -307,7 +367,10 @@ export async function finalizeSession({
   env = process.env,
   now = new Date()
 }) {
-  const candidate = path.join(paths.workDir, "output.partial.mp4");
+  const originalCandidate = path.join(paths.workDir, "output.partial.mp4");
+  const candidate = manifest.validation?.recoveryMode === "reencoded_after_decode_error"
+    ? path.join(paths.workDir, "output.repaired.partial.mp4")
+    : originalCandidate;
   const concatFile = path.join(paths.workDir, "concat.txt");
   const alreadyPublished = await stat(manifest.reservedOutputPath).catch(
     () => null
@@ -335,6 +398,20 @@ export async function finalizeSession({
       error: manifest.lastError
     };
   }
+  if (
+    (manifest.state === "finalize_failed" &&
+      String(manifest.lastError || "").startsWith("完整解码校验失败:")) ||
+    manifest.state === "repairing" ||
+    (manifest.state === "reencode_required" && manifest.pendingDecodeRepair)
+  ) {
+    const requireAudio = (await probe(env, originalCandidate)).streams.some(
+      stream => stream.codec_type === "audio"
+    );
+    return recoverDecodeFailure({
+      manifest, paths, env, now, availableBytes, totalBytes, requireAudio,
+      resumeInterrupted: manifest.state === "repairing"
+    });
+  }
   if (manifest.state === "verified") {
     const candidateInfo = await stat(candidate).catch(() => null);
     if (candidateInfo?.size) {
@@ -358,6 +435,7 @@ export async function finalizeSession({
     manifest.state = "remuxing";
     manifest.lastError = null;
     await saveSession(manifest, paths);
+    let requireAudio = false;
     try {
       const fragments = [];
       for (const fragment of manifest.fragments) {
@@ -376,7 +454,7 @@ export async function finalizeSession({
         probes.push(await probe(env, filename));
       }
       const signatures = new Set(probes.map(mediaSignature));
-      const requireAudio = probes.some(media =>
+      requireAudio = probes.some(media =>
         (media.streams || []).some(stream => stream.codec_type === "audio")
       );
       const requiresEncoding = signatures.size > 1;
@@ -423,6 +501,12 @@ export async function finalizeSession({
         now
       });
     } catch (error) {
+      if (error instanceof DecodeValidationError) {
+        manifest.lastError = error.message;
+        return recoverDecodeFailure({
+          manifest, paths, env, now, availableBytes, totalBytes, requireAudio
+        });
+      }
       manifest.lastError = error.message;
       await writeFile(
         path.join(paths.workDir, `finalize-${manifest.finalizeAttempts}.log`),
@@ -448,12 +532,19 @@ export async function finalizeSession({
 export async function finalizePendingSessions({
   outputRoot,
   env = process.env,
-  now = new Date()
+  now = new Date(),
+  canonicalRoomId = null
 }) {
-  const sessions = await listSessions(outputRoot);
+  const sessions = await listSessions(outputRoot, {
+    canonicalRoomId,
+    role: "recoverable"
+  });
   const results = [];
   for (const session of sessions) {
-    if (!RECOVERABLE_STATES.has(session.manifest.state)) {
+    if (
+      session.manifest.state === "repairing" &&
+      now.valueOf() - Date.parse(session.manifest.updatedAt) < REPAIR_STALE_MS
+    ) {
       continue;
     }
     results.push(

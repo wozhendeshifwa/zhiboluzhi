@@ -1,6 +1,7 @@
 import {
   runWorker,
   sendControl,
+  ensureWorker,
   startWorker,
   stopWorker
 } from "../control.mjs";
@@ -20,6 +21,11 @@ export async function workerCommand({ env, paths }) {
 
 export async function startCommand({ env, paths }) {
   printJson(await startWorker({ env, paths }));
+  return 0;
+}
+
+export async function ensureCommand({ env, paths }) {
+  printJson(await ensureWorker({ env, paths }));
   return 0;
 }
 

@@ -1,10 +1,11 @@
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileExists, readConfig } from "./config.mjs";
 import { runProcess } from "./process-runner.mjs";
 
-const TASK_NAME = "BiliRecorder\\Autostart";
+const TASK_NAME = "BiliRecorder-Guardian";
+const LEGACY_TASK_NAME = "BiliRecorder\\Autostart";
 const cliModulePath = fileURLToPath(new URL("./cli.mjs", import.meta.url));
 
 export class WindowsIntegrationError extends Error {
@@ -58,13 +59,13 @@ function shortcutPath(env) {
 }
 
 function workerCommand() {
-  return `"${process.execPath}" "${cliModulePath}" __worker`;
+  return `"${process.execPath}" "${cliModulePath}" ensure`;
 }
 
-async function queryScheduledTask() {
+async function queryScheduledTask(taskName = TASK_NAME) {
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    `$task = Get-ScheduledTask -TaskName '${TASK_NAME}'`,
+    `$task = Get-ScheduledTask -TaskName '${taskName.replaceAll("'", "''")}'`,
     "$task | Select-Object TaskName,State,@{n='Action';e={$_.Actions | ConvertTo-Json -Compress}},@{n='Trigger';e={$_.Triggers | ConvertTo-Json -Compress}} | ConvertTo-Json -Compress"
   ].join("; ");
   const result = await runProcess("powershell.exe", [
@@ -83,7 +84,24 @@ async function queryScheduledTask() {
   }
 }
 
-async function installScheduledTask() {
+async function backupScheduledTask(paths, taskName) {
+  const existing = await runProcess("schtasks.exe", [
+    "/Query", "/TN", taskName, "/XML"
+  ]);
+  if (existing.code !== 0) {
+    return null;
+  }
+  await mkdir(paths.backupDir, { recursive: true });
+  const destination = path.join(
+    paths.backupDir,
+    `task-${Date.now()}-${process.pid}.xml`
+  );
+  await writeFile(destination, existing.stdout, "utf8");
+  return destination;
+}
+
+async function installScheduledTask(paths) {
+  await backupScheduledTask(paths, TASK_NAME);
   const create = await runProcess("schtasks.exe", [
     "/Create",
     "/TN",
@@ -91,9 +109,9 @@ async function installScheduledTask() {
     "/TR",
     workerCommand(),
     "/SC",
-    "ONLOGON",
-    "/DELAY",
-    "0000:30",
+    "MINUTE",
+    "/MO",
+    "1",
     "/RL",
     "LIMITED",
     "/F"
@@ -101,32 +119,42 @@ async function installScheduledTask() {
   if (create.code !== 0) {
     return { ok: false, error: create.stderr.trim() || create.stdout.trim() };
   }
-  const readBack = await queryScheduledTask();
-  if (!readBack || readBack.TaskName !== TASK_NAME) {
+  const readBack = await runProcess("schtasks.exe", [
+    "/Query", "/TN", TASK_NAME, "/FO", "LIST"
+  ]);
+  if (readBack.code !== 0) {
     return { ok: false, error: "计划任务创建后无法读回" };
   }
-  return { ok: true, task: readBack };
+  return { ok: true };
 }
 
-async function removeScheduledTask() {
+async function removeScheduledTask(taskName = TASK_NAME) {
   const result = await runProcess("schtasks.exe", [
     "/Delete",
     "/TN",
-    TASK_NAME,
+    taskName,
     "/F"
   ]);
   return result.code === 0;
 }
 
-async function installStartupShortcut(env) {
+async function installStartupShortcut(env, paths) {
   const target = shortcutPath(env);
+  await mkdir(path.dirname(target), { recursive: true });
+  if (await fileExists(target)) {
+    await mkdir(paths.backupDir, { recursive: true });
+    await copyFile(
+      target,
+      path.join(paths.backupDir, `startup-${Date.now()}-${process.pid}.lnk`)
+    );
+  }
   const script = [
     "$ErrorActionPreference = 'Stop'",
     `$shortcutPath = '${target.replaceAll("'", "''")}'`,
     "$shell = New-Object -ComObject WScript.Shell",
     "$shortcut = $shell.CreateShortcut($shortcutPath)",
     `$shortcut.TargetPath = '${process.execPath.replaceAll("'", "''")}'`,
-    `$shortcut.Arguments = '"${cliModulePath.replaceAll("'", "''")}" __worker'`,
+    `$shortcut.Arguments = '"${cliModulePath.replaceAll("'", "''")}" ensure'`,
     `$shortcut.WorkingDirectory = '${path.dirname(cliModulePath).replaceAll("'", "''")}'`,
     "$shortcut.WindowStyle = 7",
     "$shortcut.Save()"
@@ -178,11 +206,21 @@ export async function installStartup({ env, paths }) {
     throw new WindowsIntegrationError("计划任务与启动文件夹均不可用", 5);
   }
 
-  const scheduled = await installScheduledTask();
+  const scheduled = await installScheduledTask(paths);
   if (scheduled.ok) {
-    return { mechanism: "scheduled-task", taskName: TASK_NAME };
+    await backupScheduledTask(paths, LEGACY_TASK_NAME);
+    await removeScheduledTask(LEGACY_TASK_NAME);
+    const shortcutInstalled = await installStartupShortcut(env, paths);
+    if (!shortcutInstalled) {
+      await rm(shortcutPath(env), { force: true });
+    }
+    return {
+      mechanism: "scheduled-task",
+      taskName: TASK_NAME,
+      shortcutInstalled
+    };
   }
-  const shortcutInstalled = await installStartupShortcut(env);
+  const shortcutInstalled = await installStartupShortcut(env, paths);
   if (shortcutInstalled) {
     return {
       mechanism: "startup-folder-fallback",
@@ -228,6 +266,7 @@ export async function uninstallStartup({ env }) {
     return { mechanism: "none" };
   }
   await removeScheduledTask();
+  await removeScheduledTask(LEGACY_TASK_NAME);
   await rm(shortcutPath(env), { force: true });
   return { mechanism: "none" };
 }

@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { finalizeSession } from "../src/finalizer.mjs";
+import { finalizePendingSessions, finalizeSession } from "../src/finalizer.mjs";
 import { resolveExecutable } from "../src/process-runner.mjs";
 
 const cliPath = path.resolve("src/cli.mjs");
@@ -225,6 +225,22 @@ async function generateVideoOnlyTs(filename) {
     filename
   ]);
   assert.equal(result.code, 0, result.stderr);
+}
+
+async function generateDamagedTs(filename) {
+  const result = await run(ffmpegPath, [
+    "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+    "-t", "6", "-c:v", "libx264", "-preset", "ultrafast",
+    "-g", "60", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    "-f", "mpegts", "-y", filename
+  ]);
+  assert.equal(result.code, 0, result.stderr);
+  const bytes = await readFile(filename);
+  const packetStart = Math.floor(bytes.length * 0.45 / 188) * 188;
+  bytes.fill(0, packetStart + 4, packetStart + 124);
+  await writeFile(filename, bytes);
 }
 
 async function startFixture(sourcePath) {
@@ -456,6 +472,121 @@ test("a video-only source publishes without inventing an audio stream", async ()
   assert.ok(streamTypes.includes("video"));
   assert.ok(!streamTypes.includes("audio"));
 });
+
+test("a damaged video frame is reencoded and published automatically", async () => {
+  const environment = await isolatedEnvironment();
+  const workDir = path.join(environment.outputDir, ".work", "damaged-frame");
+  const fragmentsDir = path.join(workDir, "fragments");
+  const fragment = path.join(fragmentsDir, "000001.ts");
+  const reservedOutputPath = path.join(
+    environment.outputDir, "面试鸭", "2026-12-09", "19-26_damaged.mp4"
+  );
+  await mkdir(fragmentsDir, { recursive: true });
+  await generateDamagedTs(fragment);
+  const manifest = {
+    version: 1,
+    sessionId: "damaged-frame",
+    canonicalRoomId: "1989946165",
+    sourceLiveTime: "2026-12-09T19:26:25+08:00",
+    reservedOutputPath,
+    state: "finalizing",
+    finalizeAttempts: 0,
+    fragments: [{ path: fragment, state: "captured", bytes: (await stat(fragment)).size }]
+  };
+  const result = await finalizeSession({
+    manifest,
+    paths: {
+      workDir,
+      manifestPath: path.join(workDir, "manifest.json"),
+      statePath: path.join(workDir, "state.json"),
+      fragmentsDir
+    },
+    env: {
+      ...process.env,
+      BILI_REC_FFMPEG_COMMAND: JSON.stringify([ffmpegPath]),
+      BILI_REC_FFPROBE_PATH: ffprobePath,
+      BILI_REC_DISK_FIXTURE_BYTES: String(200 * GIB)
+    }
+  });
+  assert.equal(result.state, "published", result.error);
+  assert.equal(result.evidence.recoveryMode, "reencoded_after_decode_error");
+  await access(reservedOutputPath, fsConstants.R_OK);
+});
+
+test("an active repair is not started again by another worker poll", async () => {
+  const environment = await isolatedEnvironment();
+  const workDir = path.join(environment.outputDir, ".work", "active-repair");
+  await mkdir(workDir, { recursive: true });
+  const manifest = {
+    version: 1,
+    sessionId: "active-repair",
+    canonicalRoomId: "1989946165",
+    sourceLiveTime: "2026-12-09T19:26:25+08:00",
+    state: "repairing",
+    updatedAt: "2026-12-10T12:00:00+08:00",
+    fragments: []
+  };
+  await writeFile(path.join(workDir, "manifest.json"), JSON.stringify(manifest));
+  const results = await finalizePendingSessions({
+    outputRoot: environment.outputDir,
+    now: new Date("2026-12-10T12:30:00+08:00")
+  });
+  assert.deepEqual(results, []);
+  assert.equal(
+    JSON.parse(await readFile(path.join(workDir, "manifest.json"), "utf8")).state,
+    "repairing"
+  );
+});
+
+for (const recoveryState of ["finalize_failed", "repairing"]) {
+test(`${recoveryState} decode session can resume the repair fallback`, async () => {
+  const environment = await isolatedEnvironment();
+  const workDir = path.join(environment.outputDir, ".work", "previously-failed");
+  const fragmentsDir = path.join(workDir, "fragments");
+  const fragment = path.join(fragmentsDir, "000001.ts");
+  const candidate = path.join(workDir, "output.partial.mp4");
+  const reservedOutputPath = path.join(
+    environment.outputDir, "面试鸭", "2026-12-09", "19-26_recovered.mp4"
+  );
+  await mkdir(fragmentsDir, { recursive: true });
+  await generateDamagedTs(fragment);
+  const remuxed = await run(ffmpegPath, [
+    "-hide_banner", "-loglevel", "error", "-i", fragment,
+    "-c", "copy", "-y", candidate
+  ]);
+  assert.equal(remuxed.code, 0, remuxed.stderr);
+  const manifest = {
+    version: 1,
+    sessionId: "previously-failed",
+    canonicalRoomId: "1989946165",
+    sourceLiveTime: "2026-12-09T19:26:25+08:00",
+    reservedOutputPath,
+    state: recoveryState,
+    finalizeAttempts: 2,
+    reencodeAttempts: recoveryState === "repairing" ? 1 : 0,
+    lastError: "完整解码校验失败: damaged H.264 frame",
+    fragments: [{ path: fragment, state: "interrupted", bytes: (await stat(fragment)).size }]
+  };
+  const result = await finalizeSession({
+    manifest,
+    paths: {
+      workDir,
+      manifestPath: path.join(workDir, "manifest.json"),
+      statePath: path.join(workDir, "state.json"),
+      fragmentsDir
+    },
+    env: {
+      ...process.env,
+      BILI_REC_FFMPEG_COMMAND: JSON.stringify([ffmpegPath]),
+      BILI_REC_FFPROBE_PATH: ffprobePath,
+      BILI_REC_DISK_FIXTURE_BYTES: String(200 * GIB)
+    }
+  });
+  assert.equal(result.state, "published", result.error);
+  assert.equal(result.evidence.recoveryMode, "reencoded_after_decode_error");
+  await access(reservedOutputPath, fsConstants.R_OK);
+});
+}
 
 test("final publication never overwrites an occupied reserved path", async () => {
   const environment = await isolatedEnvironment();

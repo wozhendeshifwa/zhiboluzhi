@@ -11,19 +11,53 @@ import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "./json-store.mjs";
 
-const ACTIVE_STATES = new Set([
-  "recording",
-  "reconnecting",
-  "awaiting_reconnect",
-  "interrupted",
-  "disk_paused"
+/**
+ * The single authority on what a persisted session state *means*.
+ *
+ * A state is not one thing: the same session can be "currently occupying a
+ * slot" while recording, "worth nagging about" while failed, and "safe to
+ * retry finalization" while published. Callers were each carrying their own
+ * partial copy of this knowledge as a separate Set, so the three answers
+ * drifted independently.
+ *
+ * Roles:
+ *   active      - the room is considered occupied; do not start a new session.
+ *   attention   - surfaced to the operator because it needs a decision.
+ *   recoverable - safe for the finalization sweeper to pick up again.
+ *
+ * Adding a state without a row here is a bug, not a default: every lookup
+ * fails closed to "no role".
+ */
+const SESSION_STATE_ROLES = new Map([
+  ["recording", ["active"]],
+  ["reconnecting", ["active"]],
+  ["awaiting_reconnect", ["active"]],
+  ["interrupted", ["active"]],
+  ["disk_paused", ["active"]],
+  ["finalizing", ["recoverable"]],
+  ["remuxing", ["recoverable"]],
+  ["validating", ["recoverable"]],
+  ["verified", ["recoverable"]],
+  ["published", ["recoverable"]],
+  ["repairing", ["attention", "recoverable"]],
+  ["preserved_no_space", ["attention", "recoverable"]],
+  ["reencode_required", ["attention", "recoverable"]],
+  ["cleanup_pending", ["attention", "recoverable"]],
+  // Deliberately not recoverable: a failed finalization must not be retried on
+  // its own, or a corrupt session would re-run FFmpeg on every sweep.
+  ["finalize_failed", ["attention"]]
 ]);
-const ATTENTION_STATES = new Set([
-  "finalize_failed",
-  "preserved_no_space",
-  "reencode_required",
-  "cleanup_pending"
+
+export const SESSION_ROLES = Object.freeze([
+  "active",
+  "attention",
+  "recoverable"
 ]);
+
+export function sessionHasRole(state, role) {
+  return SESSION_STATE_ROLES.get(state)?.includes(role) ?? false;
+}
+
 const DEGRADED_RECOVERY_MS = 5 * 60 * 1000;
 const OFFLINE_WINDOW_MS = 30 * 60 * 1000;
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -148,7 +182,7 @@ function sessionIdFor(canonicalRoomId, sourceLiveTime) {
   return `${compact}-${canonicalRoomId}-${digest}`;
 }
 
-export async function sessionPaths(outputRoot, sessionId) {
+export function sessionPaths(outputRoot, sessionId) {
   const workDir = path.join(outputRoot, ".work", sessionId);
   return {
     workDir,
@@ -174,7 +208,13 @@ export async function saveSession(manifest, paths = null) {
   return manifest;
 }
 
-async function activeSessions(outputRoot, canonicalRoomId) {
+export async function listSessions(
+  outputRoot,
+  { canonicalRoomId = null, role = null } = {}
+) {
+  if (role && !SESSION_ROLES.includes(role)) {
+    throw new Error(`未知的场次角色: ${role}`);
+  }
   const workRoot = path.join(outputRoot, ".work");
   let names;
   try {
@@ -184,17 +224,18 @@ async function activeSessions(outputRoot, canonicalRoomId) {
   }
   const sessions = [];
   for (const name of names) {
-    const paths = await sessionPaths(outputRoot, name);
+    const paths = sessionPaths(outputRoot, name);
     try {
       const manifest = JSON.parse(await readFile(paths.manifestPath, "utf8"));
-      if (
-        manifest.canonicalRoomId === canonicalRoomId &&
-        ACTIVE_STATES.has(manifest.state)
-      ) {
-        sessions.push({ manifest, paths });
+      if (canonicalRoomId && manifest.canonicalRoomId !== canonicalRoomId) {
+        continue;
       }
+      if (role && !sessionHasRole(manifest.state, role)) {
+        continue;
+      }
+      sessions.push({ manifest, paths });
     } catch {
-      // An incomplete unrelated workspace is left untouched for diagnosis.
+      // Incomplete or unrelated workspaces stay untouched for diagnosis.
     }
   }
   return sessions.sort(
@@ -205,45 +246,24 @@ async function activeSessions(outputRoot, canonicalRoomId) {
 }
 
 export async function findActiveSession(outputRoot, canonicalRoomId) {
-  return (await activeSessions(outputRoot, canonicalRoomId))[0] || null;
+  return (
+    (await listSessions(outputRoot, { canonicalRoomId, role: "active" }))[0] ||
+    null
+  );
 }
 
 export function isActiveState(state) {
-  return ACTIVE_STATES.has(state);
-}
-
-export async function listSessions(outputRoot) {
-  const workRoot = path.join(outputRoot, ".work");
-  let names;
-  try {
-    names = await readdir(workRoot);
-  } catch {
-    return [];
-  }
-  const sessions = [];
-  for (const name of names) {
-    const paths = await sessionPaths(outputRoot, name);
-    try {
-      const manifest = JSON.parse(await readFile(paths.manifestPath, "utf8"));
-      sessions.push({ manifest, paths });
-    } catch {
-      // Incomplete workspaces remain untouched for diagnosis.
-    }
-  }
-  return sessions.sort(
-    (left, right) =>
-      Date.parse(right.manifest.sourceLiveTime) -
-      Date.parse(left.manifest.sourceLiveTime)
-  );
+  return sessionHasRole(state, "active");
 }
 
 export async function findAttentionSession(outputRoot, canonicalRoomId) {
   return (
-    (await listSessions(outputRoot)).find(
-      session =>
-        session.manifest.canonicalRoomId === canonicalRoomId &&
-        ATTENTION_STATES.has(session.manifest.state)
-    ) || null
+    (
+      await listSessions(outputRoot, {
+        canonicalRoomId,
+        role: "attention"
+      })
+    )[0] || null
   );
 }
 
@@ -292,7 +312,7 @@ export async function ensureSession({ outputRoot, target, room, now = new Date()
   }
 
   const sessionId = sessionIdFor(target.canonicalRoomId, sourceLiveTime);
-  const paths = await sessionPaths(outputRoot, sessionId);
+  const paths = sessionPaths(outputRoot, sessionId);
   const initialTitle = room.title || "直播";
   const manifest = {
     version: 1,

@@ -1,18 +1,26 @@
-import path from "node:path";
 import { getRoomStatus } from "./bilibili.mjs";
-import { fileExists, readConfig } from "./config.mjs";
+import { readConfig } from "./config.mjs";
 import { getWorkerStatus } from "./control.mjs";
 import { checkNewRecordingAdmission } from "./disk.mjs";
-import { commandFromValue } from "./process-runner.mjs";
+import {
+  missingToolTargets,
+  resolveFfmpegCommand,
+  resolveFfprobeCommand
+} from "./toolchain.mjs";
 import { getStartupStatus } from "./windows.mjs";
-import { resolveExecutable } from "./process-runner.mjs";
-
-async function commandExists(command) {
-  return Boolean(await resolveExecutable(command));
-}
 
 function check(name, ok, detail) {
   return { name, ok, detail };
+}
+
+async function toolCheck(name, argv, env) {
+  const missing = await missingToolTargets(argv, env);
+  const detail = argv.join(" ");
+  return check(
+    name,
+    missing.length === 0,
+    missing.length === 0 ? detail : `找不到：${missing.join(", ")}`
+  );
 }
 
 export async function runDoctor({ env, paths }) {
@@ -41,25 +49,10 @@ export async function runDoctor({ env, paths }) {
     )
   );
 
-  const ffmpegCommand = commandFromValue(
-    env.BILI_REC_FFMPEG_COMMAND,
-    env.BILI_REC_FFMPEG_PATH || "ffmpeg.exe"
-  )[0];
-  const ffprobePath = env.BILI_REC_FFPROBE_PATH || "ffprobe.exe";
-  checks.push(
-    check(
-      "ffmpeg",
-      await commandExists(ffmpegCommand),
-      ffmpegCommand
-    )
-  );
-  checks.push(
-    check(
-      "ffprobe",
-      await commandExists(ffprobePath),
-      ffprobePath
-    )
-  );
+  const ffmpegArgv = await resolveFfmpegCommand(env);
+  const ffprobeArgv = await resolveFfprobeCommand(env);
+  checks.push(await toolCheck("ffmpeg", ffmpegArgv, env));
+  checks.push(await toolCheck("ffprobe", ffprobeArgv, env));
 
   if (config?.targets?.[0]) {
     try {

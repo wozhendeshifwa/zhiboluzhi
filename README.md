@@ -49,8 +49,9 @@ current live room through Bilibili's public API before it is saved.
 `start` launches one hidden background worker. `status` communicates with it
 over a current-user Windows named pipe; running it again does not create a
 second worker. `stop` performs an idempotent graceful stop.
+An explicit `stop` also pauses automatic recovery; `start` enables it again.
 
-## Windows login startup
+## Windows startup and recovery
 
 ```powershell
 bili-rec install-startup
@@ -59,10 +60,13 @@ bili-rec uninstall-startup
 ```
 
 The preferred mechanism is the current-user scheduled task
-`\BiliRecorder\Autostart`, triggered 30 seconds after login. The installer reads
-the task back after creation. If scheduling policy rejects the task,
-`bili-rec` falls back to the current user's Startup folder and reports
-`startup-folder-fallback`; if both fail, the exit code is `5`.
+`\BiliRecorder-Guardian`. It runs `bili-rec ensure` every minute, restarting a
+worker that exited unexpectedly without creating a second worker. A Startup
+folder shortcut also starts monitoring promptly after login. The installer
+backs up an existing shortcut before updating it and reads the task back after
+creation. If scheduling policy rejects the task, the shortcut remains a
+login-only fallback and the command reports `startup-folder-fallback`; if both
+fail, the exit code is `5`.
 
 `bili-rec notify test` uses the same notification adapter as a live event but
 is explicitly marked as a test. Same-room duplicate live notifications are
