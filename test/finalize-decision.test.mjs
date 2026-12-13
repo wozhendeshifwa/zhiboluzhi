@@ -110,3 +110,58 @@ test("an unknown or absent state is deferred rather than treated as published", 
   assert.equal(finalizeDecision({ state: undefined }).action, "defer");
   assert.equal(finalizeDecision({}).action, "defer");
 });
+
+const GIB = 1024 ** 3;
+
+test("low disk preserves the 场次 without publishing", () => {
+  const decision = finalizeDecision({
+    state: "finalizing",
+    availableBytes: 2 * GIB,
+    totalSessionBytes: 0
+  });
+  assert.equal(decision.action, "preserve_no_space");
+  // The safety line is reported so the executor can put it in lastError.
+  assert.equal(decision.stopLine, 11 * GIB);
+});
+
+test("sufficient disk does not preserve", () => {
+  const decision = finalizeDecision({
+    state: "finalizing",
+    availableBytes: 200 * GIB,
+    totalSessionBytes: 0
+  });
+  assert.notEqual(decision.action, "preserve_no_space");
+});
+
+test("the disk guard cuts off a 场次 that is mid-repair", () => {
+  // This ordering is load-bearing: the guard runs before any state dispatch,
+  // so even an actively repairing 场次 is preserved rather than encoding into
+  // a full volume.
+  for (const state of ["repairing", "reencode_required", "remuxing", "validating"]) {
+    assert.equal(
+      finalizeDecision({
+        state,
+        availableBytes: 1 * GIB,
+        totalSessionBytes: 0
+      }).action,
+      "preserve_no_space",
+      `${state} should be cut off by the disk guard`
+    );
+  }
+});
+
+test("a published 场次 is settled before the disk is ever probed", () => {
+  // Cleanup must still finish on a volume that has run out of space, so the
+  // disk guard deliberately comes after the cleanup family.
+  const decision = finalizeDecision({
+    state: "published",
+    availableBytes: 0,
+    totalSessionBytes: 0
+  });
+  assert.equal(decision.action, "cleanup_published");
+});
+
+test("without disk facts the decision defers instead of guessing", () => {
+  const decision = finalizeDecision({ state: "finalizing" });
+  assert.equal(decision.action, "defer");
+});

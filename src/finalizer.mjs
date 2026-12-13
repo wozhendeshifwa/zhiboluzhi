@@ -81,11 +81,23 @@ export function finalizationSummary(result) {
  *
  * Actions are matched in this order; the first match wins, and that order is
  * load-bearing because some actions pre-empt others (the disk guard runs
- * before any state dispatch).
+ * before any state dispatch, so a 场次 mid-repair is still cut off by low disk).
+ *
+ * The contract is monotone: callers may ask with whatever facts they have
+ * already probed. An action is only returned once the facts justify it, so a
+ * caller that has not probed the disk yet simply gets a later action back and
+ * must ask again after probing. This keeps the disk probe lazy — a published
+ * 场次 is settled without ever touching `statfs`, which is what lets a broken
+ * volume still finish cleaning up.
  */
 export function finalizeDecision(facts) {
-  const { state, validationStreamTypes = null, publishedFileBytes = null } =
-    facts;
+  const {
+    state,
+    validationStreamTypes = null,
+    publishedFileBytes = null,
+    availableBytes = null,
+    totalSessionBytes = null
+  } = facts;
 
   const requireAudio = Boolean(
     Array.isArray(validationStreamTypes) &&
@@ -100,6 +112,19 @@ export function finalizeDecision(facts) {
     (state === "verified" && publishedFileBytes > 0)
   ) {
     return { action: "cleanup_published", requireAudio };
+  }
+
+  // The disk guard runs before any state dispatch: a 场次 that is mid-repair is
+  // still cut off here, because publishing without room for the candidate would
+  // leave a half-written 成品 behind.
+  if (availableBytes === null || totalSessionBytes === null) {
+    return { action: "defer" };
+  }
+  const stopLine = recordingStopLine({
+    largestSessionBytes: totalSessionBytes
+  });
+  if (availableBytes <= stopLine) {
+    return { action: "preserve_no_space", availableBytes, stopLine };
   }
 
   return { action: "defer" };
@@ -447,12 +472,16 @@ export async function finalizeSession({
   }
   const totalBytes = await sessionBytes(manifest);
   const availableBytes = await availableDiskBytes(path.dirname(paths.workDir), env);
-  const stopLine = recordingStopLine({
-    largestSessionBytes: totalBytes
+  const diskDecision = finalizeDecision({
+    state: manifest.state,
+    validationStreamTypes: manifest.validation?.streamTypes || null,
+    publishedFileBytes: alreadyPublished?.size || null,
+    availableBytes,
+    totalSessionBytes: totalBytes
   });
-  if (availableBytes <= stopLine) {
+  if (diskDecision.action === "preserve_no_space") {
     manifest.state = "preserved_no_space";
-    manifest.lastError = `preserved_no_space: available=${availableBytes}, required=${stopLine}`;
+    manifest.lastError = `preserved_no_space: available=${availableBytes}, required=${diskDecision.stopLine}`;
     await saveSession(manifest, paths);
     return sessionResult(manifest, {
       state: "preserved_no_space",
