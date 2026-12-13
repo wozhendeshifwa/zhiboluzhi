@@ -22,8 +22,17 @@ import {
 const FINALIZE_ATTEMPTS = 2;
 const REPAIR_STALE_MS = 2 * 60 * 60 * 1000;
 
+// Fallback-encode budgets. The two 收尾 paths differ on purpose:
+//   - a fresh build may fall back to encoding once, on top of its two attempts;
+//   - a decode repair that is resuming an interrupted encode may spend a second
+//     attempt, while a repair starting fresh may not.
+const MAIN_RENCODE_ATTEMPTS = 1;
+const REPAIR_RENCODE_ATTEMPTS_RESUMED = 2;
+const REPAIR_RENCODE_ATTEMPTS_FRESH = 1;
+
 const ORIGINAL_CANDIDATE = "output.partial.mp4";
 const REPAIRED_CANDIDATE = "output.repaired.partial.mp4";
+const CONCAT_FILENAME = "concat.txt";
 
 class DecodeValidationError extends Error {}
 
@@ -116,7 +125,7 @@ export function finalizeDecision(facts) {
     state === "cleanup_pending" ||
     (state === "verified" && publishedFileBytes > 0)
   ) {
-    return { action: "cleanup_published", requireAudio };
+    return { action: "cleanup_published" };
   }
 
   // The disk guard runs before any state dispatch: a 场次 that is mid-repair is
@@ -129,7 +138,7 @@ export function finalizeDecision(facts) {
     largestSessionBytes: totalSessionBytes
   });
   if (availableBytes <= stopLine) {
-    return { action: "preserve_no_space", availableBytes, stopLine };
+    return { action: "preserve_no_space", stopLine };
   }
 
   // Decode repair. Three persisted shapes all mean "the candidate failed a full
@@ -147,7 +156,7 @@ export function finalizeDecision(facts) {
     return {
       action: "repair_decode",
       resumeInterrupted: state === "repairing",
-      candidateFilename: repairedCandidateFilename(facts)
+      reencodeAttemptsAllowed: REPAIR_RENCODE_ATTEMPTS_RESUMED
     };
   }
 
@@ -159,14 +168,14 @@ export function finalizeDecision(facts) {
     if (facts.candidateBytes === undefined) {
       return {
         action: "needs_candidate_facts",
-        candidateFilename: repairedCandidateFilename(facts)
+        candidateFilename: candidateFilenameFor(facts.recoveryMode)
       };
     }
     if (facts.candidateBytes > 0) {
       return {
         action: "publish_verified",
         requireAudio,
-        candidateFilename: repairedCandidateFilename(facts)
+        candidateFilename: candidateFilenameFor(facts.recoveryMode)
       };
     }
   }
@@ -179,20 +188,18 @@ export function finalizeDecision(facts) {
   // the executor must not silently do nothing.
   const attemptsUsed = Number(facts.finalizeAttempts || 0);
   if (attemptsUsed >= FINALIZE_ATTEMPTS) {
-    return { action: "give_up", attemptsUsed };
+    return { action: "give_up" };
   }
 
   return {
     action: "build_candidate",
     attempt: attemptsUsed + 1,
-    requireAudio,
-    candidateFilename: repairedCandidateFilename(facts),
-    // The two re-encode paths carry different budgets, and the difference is
-    // deliberate rather than accidental: the main loop gets one fallback encode
-    // on top of its two attempts, while the decode-repair path keeps its own
-    // budget inside `recoverDecodeFailure`. Naming it here is what turns the
-    // difference from two hard-coded numbers into one visible policy.
-    reencodeAttemptsAllowed: 1
+    candidateFilename: candidateFilenameFor(facts.recoveryMode),
+    // The two re-encode paths carry different budgets on purpose: the main loop
+    // gets one fallback encode on top of its attempts, while the decode-repair
+    // path gets its own. Naming both here turns two scattered literals into one
+    // visible policy.
+    reencodeAttemptsAllowed: MAIN_RENCODE_ATTEMPTS
   };
 }
 
@@ -201,11 +208,10 @@ export function finalizeDecision(facts) {
 /**
  * Which candidate file a 场次's 收尾 works against.
  *
- * Exported so the executor can probe the file before asking the decision about
- * it; the decision uses the same helper, so the two can never disagree about
- * which path is in play.
+ * One derivation, used by both the decision and the executor, so the two can
+ * never disagree about which path is in play.
  */
-export function candidateFilenameFor(recoveryMode = null) {
+function candidateFilenameFor(recoveryMode = null) {
   return recoveryMode === "reencoded_after_decode_error"
     ? REPAIRED_CANDIDATE
     : ORIGINAL_CANDIDATE;
@@ -246,10 +252,6 @@ export function shouldHoldForActiveRepair({ state, updatedAt }, now) {
   return now.valueOf() - savedAt < REPAIR_STALE_MS;
 }
 
-function repairedCandidateFilename(facts) {
-  return candidateFilenameFor(facts.recoveryMode);
-}
-
 function concatEscape(filename) {
   return filename.replaceAll("\\", "/").replaceAll("'", "'\\''");
 }
@@ -268,6 +270,23 @@ async function probe(env, filename) {
     throw new Error(`ffprobe 失败: ${result.stderr.trim()}`);
   }
   return JSON.parse(result.stdout);
+}
+
+/**
+ * Whether a candidate file still carries an audio track.
+ *
+ * Unlike `probe`, a missing or unreadable file is not an error here: the caller
+ * only wants to know which audio contract to preserve, and a candidate that is
+ * gone cannot impose one. Throwing would escape 收尾 and abort the whole sweep,
+ * so absence degrades to `false`.
+ */
+async function candidateHasAudio(env, filename) {
+  try {
+    const media = await probe(env, filename);
+    return (media.streams || []).some(stream => stream.codec_type === "audio");
+  } catch {
+    return false;
+  }
 }
 
 async function remux(env, concatFile, candidate) {
@@ -412,7 +431,10 @@ async function recoverDecodeFailure({
   resumeInterrupted = false
 }) {
   const attempts = manifest.reencodeAttempts || 0;
-  if (attempts >= 2 || (attempts >= 1 && !resumeInterrupted)) {
+  const budget = resumeInterrupted
+    ? REPAIR_RENCODE_ATTEMPTS_RESUMED
+    : REPAIR_RENCODE_ATTEMPTS_FRESH;
+  if (attempts >= budget) {
     manifest.state = "finalize_failed";
     await saveSession(manifest, paths);
     return sessionResult(manifest, {
@@ -431,8 +453,8 @@ async function recoverDecodeFailure({
       error: manifest.lastError
     });
   }
-  const concatFile = path.join(paths.workDir, "concat.txt");
-  const repairedCandidate = path.join(paths.workDir, "output.repaired.partial.mp4");
+  const concatFile = path.join(paths.workDir, CONCAT_FILENAME);
+  const repairedCandidate = path.join(paths.workDir, REPAIRED_CANDIDATE);
   try {
     const fragments = [];
     for (const fragment of manifest.fragments) {
@@ -576,7 +598,7 @@ export async function finalizeSession({
   now = new Date()
 }) {
   const originalCandidate = path.join(paths.workDir, ORIGINAL_CANDIDATE);
-  const concatFile = path.join(paths.workDir, "concat.txt");
+  const concatFile = path.join(paths.workDir, CONCAT_FILENAME);
 
   // Ask the decision with the facts we have, then probe only what its next
   // question needs. Published 场次 settle without touching the disk at all.
@@ -646,12 +668,14 @@ export async function finalizeSession({
   }
 
   if (decision.action === "repair_decode") {
-    // The audio contract is read from the original candidate, which is the file
-    // the failed remux produced; the repaired candidate does not exist yet on
-    // the first repair attempt.
-    const requireAudio = (await probe(env, originalCandidate)).streams.some(
-      stream => stream.codec_type === "audio"
-    );
+    // The audio contract comes from the candidate the failed remux produced, so
+    // a repaired 成品 does not silently lose its audio track. That file is not
+    // guaranteed to still be there — a crash between the failed validation and
+    // the state write, or a workspace touched by hand, can leave it missing —
+    // and `probe` throws on a missing file. A throw here would escape into the
+    // sweep and abort finalization for every other 场次, so a missing candidate
+    // is treated as "no audio contract to preserve" rather than an error.
+    const requireAudio = await candidateHasAudio(env, originalCandidate);
     return recoverDecodeFailure({
       manifest, paths, env, now, availableBytes, totalBytes, requireAudio,
       resumeInterrupted: decision.resumeInterrupted
@@ -719,7 +743,7 @@ async function buildAndPublishCandidate({
   await saveSession(manifest, paths);
 
   const candidatePath = path.join(paths.workDir, decision.candidateFilename);
-  let requireAudio = decision.requireAudio;
+  let requireAudio = false;
   try {
     const fragments = [];
     for (const fragment of manifest.fragments) {

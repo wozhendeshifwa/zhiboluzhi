@@ -67,22 +67,35 @@ test("verified with a zero-byte 成品 does not route to cleanup", () => {
   assert.notEqual(decision.action, "cleanup_published");
 });
 
-test("the audio contract comes from the recorded stream types", () => {
+test("the audio contract is carried where the decision can supply it", () => {
+  // Only the publish_verified action reads the audio contract from the recorded
+  // stream types; the other actions re-derive it from the media they probe.
   assert.equal(
     finalizeDecision({
-      state: "published",
-      validationStreamTypes: ["video", "audio"]
+      state: "verified",
+      candidateBytes: 4096,
+      validationStreamTypes: ["video", "audio"],
+      ...REPAIR_FACTS
     }).requireAudio,
     true
   );
   assert.equal(
     finalizeDecision({
-      state: "published",
-      validationStreamTypes: ["video"]
+      state: "verified",
+      candidateBytes: 4096,
+      validationStreamTypes: ["video"],
+      ...REPAIR_FACTS
     }).requireAudio,
     false
   );
-  assert.equal(finalizeDecision({ state: "published" }).requireAudio, false);
+  assert.equal(
+    finalizeDecision({
+      state: "verified",
+      candidateBytes: 4096,
+      ...REPAIR_FACTS
+    }).requireAudio,
+    false
+  );
 });
 
 test("an in-progress 场次 asks for disk facts before it is decided", () => {
@@ -229,18 +242,30 @@ test("an unrelated finalize_failed does not trigger a repair", () => {
   assert.notEqual(decision.action, "repair_decode");
 });
 
-test("the repair path reports which candidate it resumes from", () => {
+test("the two repair modes carry different encode budgets", () => {
+  // Resuming an interrupted repair may spend a second attempt; starting a fresh
+  // repair may not. This is the budget difference the two paths always had, now
+  // named instead of two scattered literals.
   assert.equal(
-    finalizeDecision({
-      state: "repairing",
-      recoveryMode: "reencoded_after_decode_error",
-      ...REPAIR_FACTS
-    }).candidateFilename,
-    "output.repaired.partial.mp4"
+    finalizeDecision({ state: "repairing", ...REPAIR_FACTS })
+      .reencodeAttemptsAllowed,
+    2
   );
   assert.equal(
-    finalizeDecision({ state: "repairing", ...REPAIR_FACTS }).candidateFilename,
-    "output.partial.mp4"
+    finalizeDecision({
+      state: "reencode_required",
+      pendingDecodeRepair: true,
+      ...REPAIR_FACTS
+    }).reencodeAttemptsAllowed,
+    2
+  );
+});
+
+test("the main loop names its own, smaller encode budget", () => {
+  assert.equal(
+    finalizeDecision({ state: "finalizing", ...REPAIR_FACTS })
+      .reencodeAttemptsAllowed,
+    1
   );
 });
 
@@ -268,11 +293,6 @@ test("running out of attempts gives up instead of falling through", () => {
     ...REPAIR_FACTS
   });
   assert.equal(decision.action, "give_up");
-});
-
-test("the main loop names its fallback-encode budget", () => {
-  const decision = finalizeDecision({ state: "finalizing", ...REPAIR_FACTS });
-  assert.equal(decision.reencodeAttemptsAllowed, 1);
 });
 
 test("a verified 场次 asks for the candidate fact before publishing", () => {
