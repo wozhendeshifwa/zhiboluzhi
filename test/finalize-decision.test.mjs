@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { finalizeDecision } from "../src/finalizer.mjs";
+import {
+  finalizeDecision,
+  shouldHoldForActiveRepair
+} from "../src/finalizer.mjs";
 
 /**
  * 收尾判定 tests.
@@ -82,7 +85,7 @@ test("the audio contract comes from the recorded stream types", () => {
   assert.equal(finalizeDecision({ state: "published" }).requireAudio, false);
 });
 
-test("an in-progress 场次 is deferred, not decided here yet", () => {
+test("an in-progress 场次 asks for disk facts before it is decided", () => {
   for (const state of [
     "recording",
     "reconnecting",
@@ -99,16 +102,19 @@ test("an in-progress 场次 is deferred, not decided here yet", () => {
   ]) {
     assert.equal(
       finalizeDecision({ state }).action,
-      "defer",
-      `${state} should not be decided by the cleanup family`
+      "needs_disk_facts",
+      `${state} must not be settled before the disk is probed`
     );
   }
 });
 
-test("an unknown or absent state is deferred rather than treated as published", () => {
-  assert.equal(finalizeDecision({ state: "some_future_state" }).action, "defer");
-  assert.equal(finalizeDecision({ state: undefined }).action, "defer");
-  assert.equal(finalizeDecision({}).action, "defer");
+test("an unknown or absent state is not treated as published", () => {
+  assert.equal(
+    finalizeDecision({ state: "some_future_state" }).action,
+    "needs_disk_facts"
+  );
+  assert.equal(finalizeDecision({ state: undefined }).action, "needs_disk_facts");
+  assert.equal(finalizeDecision({}).action, "needs_disk_facts");
 });
 
 const GIB = 1024 ** 3;
@@ -161,9 +167,9 @@ test("a published 场次 is settled before the disk is ever probed", () => {
   assert.equal(decision.action, "cleanup_published");
 });
 
-test("without disk facts the decision defers instead of guessing", () => {
+test("without disk facts the decision asks for them instead of guessing", () => {
   const decision = finalizeDecision({ state: "finalizing" });
-  assert.equal(decision.action, "defer");
+  assert.equal(decision.action, "needs_disk_facts");
 });
 
 const REPAIR_FACTS = { availableBytes: 200 * GIB, totalSessionBytes: 0 };
@@ -235,5 +241,102 @@ test("the repair path reports which candidate it resumes from", () => {
   assert.equal(
     finalizeDecision({ state: "repairing", ...REPAIR_FACTS }).candidateFilename,
     "output.partial.mp4"
+  );
+});
+
+test("a fresh 场次 builds a candidate and spends the first attempt", () => {
+  const decision = finalizeDecision({ state: "finalizing", ...REPAIR_FACTS });
+  assert.equal(decision.action, "build_candidate");
+  assert.equal(decision.attempt, 1);
+});
+
+test("a 场次 that already failed once retries with the second attempt", () => {
+  const decision = finalizeDecision({
+    state: "finalizing",
+    finalizeAttempts: 1,
+    ...REPAIR_FACTS
+  });
+  assert.equal(decision.action, "build_candidate");
+  assert.equal(decision.attempt, 2);
+});
+
+test("running out of attempts gives up instead of falling through", () => {
+  // This is what stops a corrupt 场次 from re-running FFmpeg on every sweep.
+  const decision = finalizeDecision({
+    state: "finalizing",
+    finalizeAttempts: 2,
+    ...REPAIR_FACTS
+  });
+  assert.equal(decision.action, "give_up");
+});
+
+test("the main loop names its fallback-encode budget", () => {
+  const decision = finalizeDecision({ state: "finalizing", ...REPAIR_FACTS });
+  assert.equal(decision.reencodeAttemptsAllowed, 1);
+});
+
+test("a verified 场次 asks for the candidate fact before publishing", () => {
+  const decision = finalizeDecision({ state: "verified", ...REPAIR_FACTS });
+  assert.equal(decision.action, "needs_candidate_facts");
+  assert.equal(decision.candidateFilename, "output.partial.mp4");
+});
+
+test("a verified 场次 with its candidate on disk republishes directly", () => {
+  const decision = finalizeDecision({
+    state: "verified",
+    candidateBytes: 4096,
+    ...REPAIR_FACTS
+  });
+  assert.equal(decision.action, "publish_verified");
+});
+
+test("a verified 场次 whose candidate is gone falls back to building one", () => {
+  const decision = finalizeDecision({
+    state: "verified",
+    candidateBytes: 0,
+    ...REPAIR_FACTS
+  });
+  assert.equal(decision.action, "build_candidate");
+});
+
+const NOW = new Date("2026-12-14T12:00:00+08:00");
+
+test("an in-flight repair is left alone by the sweep", () => {
+  assert.equal(
+    shouldHoldForActiveRepair(
+      { state: "repairing", updatedAt: "2026-12-14T11:30:00+08:00" },
+      NOW
+    ),
+    true
+  );
+});
+
+test("a repair that stopped saving past the window is picked up again", () => {
+  assert.equal(
+    shouldHoldForActiveRepair(
+      { state: "repairing", updatedAt: "2026-12-14T08:00:00+08:00" },
+      NOW
+    ),
+    false
+  );
+});
+
+test("only a repairing 场次 is held", () => {
+  for (const state of ["finalizing", "remuxing", "validating", "finalize_failed"]) {
+    assert.equal(
+      shouldHoldForActiveRepair(
+        { state, updatedAt: "2026-12-14T11:59:00+08:00" },
+        NOW
+      ),
+      false,
+      `${state} must not be held`
+    );
+  }
+});
+
+test("an unparseable updatedAt is not treated as recent", () => {
+  assert.equal(
+    shouldHoldForActiveRepair({ state: "repairing", updatedAt: null }, NOW),
+    false
   );
 });

@@ -123,7 +123,7 @@ export function finalizeDecision(facts) {
   // still cut off here, because publishing without room for the candidate would
   // leave a half-written 成品 behind.
   if (availableBytes === null || totalSessionBytes === null) {
-    return { action: "defer" };
+    return { action: "needs_disk_facts" };
   }
   const stopLine = recordingStopLine({
     largestSessionBytes: totalSessionBytes
@@ -151,10 +151,65 @@ export function finalizeDecision(facts) {
     };
   }
 
-  return { action: "defer" };
+  // A validated candidate that survived a crash between validation and rename
+  // is republished directly, without re-running the media pipeline. Whether it
+  // is still there is a fact the caller must probe, so ask for it explicitly
+  // rather than letting the executor branch on the state string.
+  if (state === "verified") {
+    if (facts.candidateBytes === undefined) {
+      return {
+        action: "needs_candidate_facts",
+        candidateFilename: repairedCandidateFilename(facts)
+      };
+    }
+    if (facts.candidateBytes > 0) {
+      return {
+        action: "publish_verified",
+        requireAudio,
+        candidateFilename: repairedCandidateFilename(facts)
+      };
+    }
+  }
+
+  // The main loop: rebuild the candidate from the 片段 and publish it.
+  //
+  // `finalizeAttempts` bounds how many times a 场次 may try before it is failed
+  // for good, which is what stops a corrupt 场次 from re-running FFmpeg on every
+  // sweep. Running out of attempts is itself a decision, not a fall-through:
+  // the executor must not silently do nothing.
+  const attemptsUsed = Number(facts.finalizeAttempts || 0);
+  if (attemptsUsed >= FINALIZE_ATTEMPTS) {
+    return { action: "give_up", attemptsUsed };
+  }
+
+  return {
+    action: "build_candidate",
+    attempt: attemptsUsed + 1,
+    requireAudio,
+    candidateFilename: repairedCandidateFilename(facts),
+    // The two re-encode paths carry different budgets, and the difference is
+    // deliberate rather than accidental: the main loop gets one fallback encode
+    // on top of its two attempts, while the decode-repair path keeps its own
+    // budget inside `recoverDecodeFailure`. Naming it here is what turns the
+    // difference from two hard-coded numbers into one visible policy.
+    reencodeAttemptsAllowed: 1
+  };
 }
 
 
+
+/**
+ * Which candidate file a 场次's 收尾 works against.
+ *
+ * Exported so the executor can probe the file before asking the decision about
+ * it; the decision uses the same helper, so the two can never disagree about
+ * which path is in play.
+ */
+export function candidateFilenameFor(recoveryMode = null) {
+  return recoveryMode === "reencoded_after_decode_error"
+    ? REPAIRED_CANDIDATE
+    : ORIGINAL_CANDIDATE;
+}
 
 /**
  * Whether a failed 收尾 was a decode failure that still owes a repair attempt.
@@ -172,10 +227,27 @@ function isDecodeRepairPending(facts) {
   return String(facts.lastError || "").startsWith("完整解码校验失败:");
 }
 
+/**
+ * Whether the periodic sweep should leave this 场次 alone this round.
+ *
+ * An in-flight repair holds its 场次 for a while so a second worker does not
+ * start the same encode. The staleness window is measured from `updatedAt`,
+ * which is stamped on every save — so a repair that has been running longer
+ * than the window without saving is treated as abandoned and picked up again.
+ */
+export function shouldHoldForActiveRepair({ state, updatedAt }, now) {
+  if (state !== "repairing") {
+    return false;
+  }
+  const savedAt = Date.parse(updatedAt);
+  if (!Number.isFinite(savedAt)) {
+    return false;
+  }
+  return now.valueOf() - savedAt < REPAIR_STALE_MS;
+}
+
 function repairedCandidateFilename(facts) {
-  return facts.recoveryMode === "reencoded_after_decode_error"
-    ? REPAIRED_CANDIDATE
-    : ORIGINAL_CANDIDATE;
+  return candidateFilenameFor(facts.recoveryMode);
 }
 
 function concatEscape(filename) {
@@ -503,41 +575,15 @@ export async function finalizeSession({
   env = process.env,
   now = new Date()
 }) {
-  const originalCandidate = path.join(paths.workDir, "output.partial.mp4");
-  const candidate = manifest.validation?.recoveryMode === "reencoded_after_decode_error"
-    ? path.join(paths.workDir, "output.repaired.partial.mp4")
-    : originalCandidate;
+  const originalCandidate = path.join(paths.workDir, ORIGINAL_CANDIDATE);
   const concatFile = path.join(paths.workDir, "concat.txt");
+
+  // Ask the decision with the facts we have, then probe only what its next
+  // question needs. Published 场次 settle without touching the disk at all.
   const alreadyPublished = await stat(manifest.reservedOutputPath).catch(
     () => null
   );
-  const decision = finalizeDecision({
-    state: manifest.state,
-    validationStreamTypes: manifest.validation?.streamTypes || null,
-    publishedFileBytes: alreadyPublished?.size || null
-  });
-  if (decision.action === "cleanup_published") {
-    return cleanupPublishedSession(manifest, paths, env, now);
-  }
-  const totalBytes = await sessionBytes(manifest);
-  const availableBytes = await availableDiskBytes(path.dirname(paths.workDir), env);
-  const diskDecision = finalizeDecision({
-    state: manifest.state,
-    validationStreamTypes: manifest.validation?.streamTypes || null,
-    publishedFileBytes: alreadyPublished?.size || null,
-    availableBytes,
-    totalSessionBytes: totalBytes
-  });
-  if (diskDecision.action === "preserve_no_space") {
-    manifest.state = "preserved_no_space";
-    manifest.lastError = `preserved_no_space: available=${availableBytes}, required=${diskDecision.stopLine}`;
-    await saveSession(manifest, paths);
-    return sessionResult(manifest, {
-      state: "preserved_no_space",
-      error: manifest.lastError
-    });
-  }
-  const repairDecision = finalizeDecision({
+  const baseFacts = () => ({
     state: manifest.state,
     lastError: manifest.lastError || null,
     decodeRepairRequired: manifest.decodeRepairRequired === true,
@@ -545,133 +591,206 @@ export async function finalizeSession({
     recoveryMode: manifest.validation?.recoveryMode || null,
     validationStreamTypes: manifest.validation?.streamTypes || null,
     publishedFileBytes: alreadyPublished?.size || null,
+    finalizeAttempts: manifest.finalizeAttempts || 0
+  });
+
+  let decision = finalizeDecision(baseFacts());
+  if (decision.action === "cleanup_published") {
+    return cleanupPublishedSession(manifest, paths, env, now);
+  }
+
+  const totalBytes = await sessionBytes(manifest);
+  const availableBytes = await availableDiskBytes(
+    path.dirname(paths.workDir),
+    env
+  );
+  decision = finalizeDecision({
+    ...baseFacts(),
     availableBytes,
     totalSessionBytes: totalBytes
   });
-  if (repairDecision.action === "repair_decode") {
-    // The audio contract is read from the original candidate, which is always
-    // the file the failed remux produced; the repaired candidate does not exist
-    // yet on the first repair attempt.
+
+  if (decision.action === "preserve_no_space") {
+    manifest.state = "preserved_no_space";
+    manifest.lastError = `preserved_no_space: available=${availableBytes}, required=${decision.stopLine}`;
+    await saveSession(manifest, paths);
+    return sessionResult(manifest, {
+      state: "preserved_no_space",
+      error: manifest.lastError
+    });
+  }
+
+  if (decision.action === "repair_decode") {
+    // The audio contract is read from the original candidate, which is the file
+    // the failed remux produced; the repaired candidate does not exist yet on
+    // the first repair attempt.
     const requireAudio = (await probe(env, originalCandidate)).streams.some(
       stream => stream.codec_type === "audio"
     );
     return recoverDecodeFailure({
       manifest, paths, env, now, availableBytes, totalBytes, requireAudio,
-      resumeInterrupted: repairDecision.resumeInterrupted
+      resumeInterrupted: decision.resumeInterrupted
     });
   }
-  if (manifest.state === "verified") {
-    const candidateInfo = await stat(candidate).catch(() => null);
-    if (candidateInfo?.size) {
+
+  if (decision.action === "give_up") {
+    manifest.state = "finalize_failed";
+    await saveSession(manifest, paths);
+    return sessionResult(manifest, {
+      state: "finalize_failed",
+      error: manifest.lastError
+    });
+  }
+
+  // `verified` splits on whether the validated candidate is still on disk,
+  // which only the filesystem knows. The decision asks for that fact rather
+  // than having the executor branch on the state string, so the executor keeps
+  // no state comparisons of its own.
+  if (decision.action === "needs_candidate_facts") {
+    const candidatePath = path.join(paths.workDir, decision.candidateFilename);
+    const candidateInfo = await stat(candidatePath).catch(() => null);
+    decision = finalizeDecision({
+      ...baseFacts(),
+      availableBytes,
+      totalSessionBytes: totalBytes,
+      candidateBytes: candidateInfo?.size || 0
+    });
+    if (decision.action === "publish_verified") {
       const evidence = await validate(
         env,
-        candidate,
-        Boolean(manifest.validation?.streamTypes?.includes("audio"))
+        candidatePath,
+        decision.requireAudio
       );
       return await publishValidatedCandidate({
         manifest,
         paths,
-        candidate,
+        candidate: candidatePath,
         evidence,
         now
       });
     }
   }
-  manifest.finalizeAttempts ||= 0;
-  while (manifest.finalizeAttempts < FINALIZE_ATTEMPTS) {
-    manifest.finalizeAttempts += 1;
-    manifest.state = "remuxing";
-    manifest.lastError = null;
-    await saveSession(manifest, paths);
-    let requireAudio = false;
-    try {
-      const fragments = [];
-      for (const fragment of manifest.fragments) {
-        const info = await stat(fragment.path).catch(() => null);
-        if (info?.size > 0) {
-          fragments.push(fragment.path);
-        } else {
-          fragment.state = "bad";
-        }
-      }
-      if (fragments.length === 0) {
-        throw new Error("没有可收尾的录像片段");
-      }
-      const probes = [];
-      for (const filename of fragments) {
-        probes.push(await probe(env, filename));
-      }
-      const signatures = new Set(probes.map(mediaSignature));
-      requireAudio = probes.some(media =>
-        (media.streams || []).some(stream => stream.codec_type === "audio")
-      );
-      const requiresEncoding = signatures.size > 1;
-      if (requiresEncoding) {
-        const requiredBytes = reencodeRequiredBytes(totalBytes);
-        if (availableBytes < requiredBytes) {
-          manifest.state = "reencode_required";
-          manifest.lastError = `reencode_required: available=${availableBytes}, required=${requiredBytes}`;
-          await saveSession(manifest, paths);
-          return sessionResult(manifest, {
-            state: "reencode_required",
-            error: manifest.lastError
-          });
-        }
-        if ((manifest.reencodeAttempts || 0) >= 1) {
-          throw new Error("编码后备机会已用尽");
-        }
-        manifest.reencodeAttempts = (manifest.reencodeAttempts || 0) + 1;
-      }
-      await writeFile(
-        concatFile,
-        `${fragments
-          .map(filename => `file '${concatEscape(path.resolve(filename))}'`)
-          .join("\n")}\n`,
-        "utf8"
-      );
-      if (requiresEncoding) {
-        await reencode(env, concatFile, candidate);
-      } else {
-        await remux(env, concatFile, candidate);
-      }
 
-      manifest.state = "validating";
-      await saveSession(manifest, paths);
-      const evidence = await validate(env, candidate, requireAudio);
-      return await publishValidatedCandidate({
-        manifest,
-        paths,
-        candidate,
-        evidence,
-        now
-      });
-    } catch (error) {
-      if (error instanceof DecodeValidationError) {
-        manifest.lastError = error.message;
-        // Record the failure kind as a fact, so the resume path never has to
-        // match on the human-facing message again.
-        manifest.decodeRepairRequired = true;
-        return recoverDecodeFailure({
-          manifest, paths, env, now, availableBytes, totalBytes, requireAudio
+  return buildAndPublishCandidate({
+    manifest,
+    paths,
+    env,
+    now,
+    decision,
+    concatFile,
+    availableBytes,
+    totalBytes
+  });
+}
+
+/**
+ * The main 收尾 loop: turn 片段 into a candidate, validate it, publish it.
+ *
+ * The attempt budget is spent and persisted *before* the encode runs, so a
+ * crash mid-encode cannot refund an attempt. The decode-repair path already
+ * behaved this way; the two used to disagree.
+ */
+async function buildAndPublishCandidate({
+  manifest,
+  paths,
+  env,
+  now,
+  decision,
+  concatFile,
+  availableBytes,
+  totalBytes
+}) {
+  manifest.finalizeAttempts = decision.attempt;
+  manifest.state = "remuxing";
+  manifest.lastError = null;
+  await saveSession(manifest, paths);
+
+  const candidatePath = path.join(paths.workDir, decision.candidateFilename);
+  let requireAudio = decision.requireAudio;
+  try {
+    const fragments = [];
+    for (const fragment of manifest.fragments) {
+      const info = await stat(fragment.path).catch(() => null);
+      if (info?.size > 0) {
+        fragments.push(fragment.path);
+      } else {
+        fragment.state = "bad";
+      }
+    }
+    if (fragments.length === 0) {
+      throw new Error("没有可收尾的录像片段");
+    }
+    const probes = [];
+    for (const filename of fragments) {
+      probes.push(await probe(env, filename));
+    }
+    const signatures = new Set(probes.map(mediaSignature));
+    requireAudio = probes.some(media =>
+      (media.streams || []).some(stream => stream.codec_type === "audio")
+    );
+    const requiresEncoding = signatures.size > 1;
+    if (requiresEncoding) {
+      const requiredBytes = reencodeRequiredBytes(totalBytes);
+      if (availableBytes < requiredBytes) {
+        manifest.state = "reencode_required";
+        manifest.lastError = `reencode_required: available=${availableBytes}, required=${requiredBytes}`;
+        await saveSession(manifest, paths);
+        return sessionResult(manifest, {
+          state: "reencode_required",
+          error: manifest.lastError
         });
       }
-      manifest.lastError = error.message;
-      await writeFile(
-        path.join(paths.workDir, `finalize-${manifest.finalizeAttempts}.log`),
-        `${error.stack || error.message}\n`,
-        "utf8"
-      );
-      manifest.state = "finalizing";
+      if ((manifest.reencodeAttempts || 0) >= decision.reencodeAttemptsAllowed) {
+        throw new Error("编码后备机会已用尽");
+      }
+      manifest.reencodeAttempts = (manifest.reencodeAttempts || 0) + 1;
+      // Persist the spent fallback budget before the encode that spends it.
       await saveSession(manifest, paths);
     }
-  }
+    await writeFile(
+      concatFile,
+      `${fragments
+        .map(filename => `file '${concatEscape(path.resolve(filename))}'`)
+        .join("\n")}\n`,
+      "utf8"
+    );
+    if (requiresEncoding) {
+      await reencode(env, concatFile, candidatePath);
+    } else {
+      await remux(env, concatFile, candidatePath);
+    }
 
-  manifest.state = "finalize_failed";
-  await saveSession(manifest, paths);
-  return sessionResult(manifest, {
-    state: "finalize_failed",
-    error: manifest.lastError
-  });
+    manifest.state = "validating";
+    await saveSession(manifest, paths);
+    const evidence = await validate(env, candidatePath, requireAudio);
+    return await publishValidatedCandidate({
+      manifest,
+      paths,
+      candidate: candidatePath,
+      evidence,
+      now
+    });
+  } catch (error) {
+    if (error instanceof DecodeValidationError) {
+      manifest.lastError = error.message;
+      // Record the failure kind as a fact, so the resume path never has to
+      // match on the human-facing message again.
+      manifest.decodeRepairRequired = true;
+      return recoverDecodeFailure({
+        manifest, paths, env, now, availableBytes, totalBytes, requireAudio
+      });
+    }
+    manifest.lastError = error.message;
+    await writeFile(
+      path.join(paths.workDir, `finalize-${manifest.finalizeAttempts}.log`),
+      `${error.stack || error.message}\n`,
+      "utf8"
+    );
+    manifest.state = "finalizing";
+    await saveSession(manifest, paths);
+    // The attempt is spent; ask again for a retry or a final give-up.
+    return await finalizeSession({ manifest, paths, env, now });
+  }
 }
 
 export async function finalizePendingSessions({
@@ -686,10 +805,7 @@ export async function finalizePendingSessions({
   });
   const results = [];
   for (const session of sessions) {
-    if (
-      session.manifest.state === "repairing" &&
-      now.valueOf() - Date.parse(session.manifest.updatedAt) < REPAIR_STALE_MS
-    ) {
+    if (shouldHoldForActiveRepair(session.manifest, now)) {
       continue;
     }
     results.push(
