@@ -22,7 +22,7 @@ import {
 const FINALIZE_ATTEMPTS = 2;
 const REPAIR_STALE_MS = 2 * 60 * 60 * 1000;
 
-// Fallback-encode budgets. The two 收尾 paths differ on purpose:
+// Fallback-encode budgets. The two finalization paths differ on purpose:
 //   - a fresh build may fall back to encoding once, on top of its two attempts;
 //   - a decode repair that is resuming an interrupted encode may spend a second
 //     attempt, while a repair starting fresh may not.
@@ -39,8 +39,8 @@ class DecodeValidationError extends Error {}
 /**
  * The single shape of a finalization result.
  *
- * Every branch of 收尾 used to spell this object out again, and the copies had
- * drifted: some carried `evidence`, some carried `error`, some neither, and
+ * Every finalization branch used to spell this object out again, and the copies
+ * had drifted: some carried `evidence`, some carried `error`, some neither, and
  * three re-stated the state string they had just assigned to the manifest.
  * Callers therefore had to treat the presence of a field as a signal.
  *
@@ -64,7 +64,7 @@ function sessionResult(manifest, { state, finalPath = null, evidence, error }) {
 }
 
 /**
- * The compact projection a 直播目标 report carries for the last 收尾 attempt.
+ * The compact projection a target report carries for the last finalization attempt.
  *
  * Derived from the canonical result rather than re-spelled by the consumer, so
  * the two shapes cannot drift apart.
@@ -79,9 +79,9 @@ export function finalizationSummary(result) {
 }
 
 /**
- * What 收尾 should do next, given the persisted facts about a 场次.
+ * What finalization should do next, given the persisted facts about a session.
  *
- * This is the whole decision surface of 收尾, and it is deliberately pure: it
+ * This is the whole decision surface of finalization, and it is deliberately pure: it
  * receives facts that the caller has already probed and returns a record that
  * carries everything the executor needs. It touches no disk, reads no
  * environment, and never inspects `manifest`.
@@ -89,18 +89,18 @@ export function finalizationSummary(result) {
  * The rule it replaces read `manifest.state`, three other manifest fields, two
  * filesystem probes and — for the decode-repair case — the *text* of a
  * human-facing error message. Splitting it out is what makes each of the
- * sixteen entry states assertable by constructing one object literal.
+ * fifteen persisted states assertable by constructing one object literal.
  *
  * Actions are matched in this order; the first match wins, and that order is
  * load-bearing because some actions pre-empt others (the disk guard runs
- * before any state dispatch, so a 场次 mid-repair is still cut off by low disk).
+ * before any state dispatch, so a session mid-repair is still cut off by low disk).
  *
  * The contract is monotone: callers may ask with whatever facts they have
  * already probed. When an action would need disk facts the caller has not
  * supplied, the decision answers `needs_disk_facts` rather than guessing, and
  * the caller probes and asks again. This keeps the disk probe lazy — a
- * published 场次 is settled without ever touching `statfs`, which is what lets a
- * broken volume still finish cleaning up.
+ * published session is settled without ever touching `statfs`, which lets a broken
+ * volume still finish cleaning up.
  */
 export function finalizeDecision(facts) {
   const {
@@ -118,7 +118,7 @@ export function finalizeDecision(facts) {
       validationStreamTypes.includes("audio")
   );
 
-  // A 成品 that is already in place only needs its workspace cleaned up. The
+  // A published file already in place only needs its workspace cleaned up. The
   // `verified` arm covers a crash between the rename and the state write.
   if (
     state === "published" ||
@@ -128,9 +128,9 @@ export function finalizeDecision(facts) {
     return { action: "cleanup_published" };
   }
 
-  // The disk guard runs before any state dispatch: a 场次 that is mid-repair is
+  // The disk guard runs before any state dispatch: a session that is mid-repair is
   // still cut off here, because publishing without room for the candidate would
-  // leave a half-written 成品 behind.
+  // leave a half-written output behind.
   if (availableBytes === null || totalSessionBytes === null) {
     return { action: "needs_disk_facts" };
   }
@@ -180,10 +180,10 @@ export function finalizeDecision(facts) {
     }
   }
 
-  // The main loop: rebuild the candidate from the 片段 and publish it.
+  // The main loop: rebuild the candidate from the fragments and publish it.
   //
-  // `finalizeAttempts` bounds how many times a 场次 may try before it is failed
-  // for good, which is what stops a corrupt 场次 from re-running FFmpeg on every
+  // `finalizeAttempts` bounds how many times a session may try before it is failed
+  // for good, which is what stops a corrupt session from re-running FFmpeg on every
   // sweep. Running out of attempts is itself a decision, not a fall-through:
   // the executor must not silently do nothing.
   const attemptsUsed = Number(facts.finalizeAttempts || 0);
@@ -203,10 +203,8 @@ export function finalizeDecision(facts) {
   };
 }
 
-
-
 /**
- * Which candidate file a 场次's 收尾 works against.
+ * Which candidate file a session's finalization works against.
  *
  * One derivation, used by both the decision and the executor, so the two can
  * never disagree about which path is in play.
@@ -218,13 +216,13 @@ function candidateFilenameFor(recoveryMode = null) {
 }
 
 /**
- * Whether a failed 收尾 was a decode failure that still owes a repair attempt.
+ * Whether a failed finalization was a decode failure that still owes a repair attempt.
  *
  * The typed fact is `decodeRepairRequired`, set when a full-decode validation
  * fails. Workspaces written before that field existed carry only the
  * human-facing error text, so the fallback reads its prefix — kept to this one
- * place so the rest of 收尾 never has to match on a message. The fallback can be
- * deleted once no `.work` directory can predate the typed field.
+ * place so the rest of finalization never has to match on a message. The fallback
+ * can be deleted once no `.work` directory can predate the typed field.
  */
 function isDecodeRepairPending(facts) {
   if (facts.decodeRepairRequired === true) {
@@ -234,9 +232,9 @@ function isDecodeRepairPending(facts) {
 }
 
 /**
- * Whether the periodic sweep should leave this 场次 alone this round.
+ * Whether the periodic sweep should leave this session alone this round.
  *
- * An in-flight repair holds its 场次 for a while so a second worker does not
+ * An in-flight repair holds its session for a while so a second worker does not
  * start the same encode. The staleness window is measured from `updatedAt`,
  * which is stamped on every save — so a repair that has been running longer
  * than the window without saving is treated as abandoned and picked up again.
@@ -277,7 +275,7 @@ async function probe(env, filename) {
  *
  * Unlike `probe`, a missing or unreadable file is not an error here: the caller
  * only wants to know which audio contract to preserve, and a candidate that is
- * gone cannot impose one. Throwing would escape 收尾 and abort the whole sweep,
+ * gone cannot impose one. Throwing would escape finalization and abort the whole sweep,
  * so absence degrades to `false`.
  */
 async function candidateHasAudio(env, filename) {
@@ -601,7 +599,7 @@ export async function finalizeSession({
   const concatFile = path.join(paths.workDir, CONCAT_FILENAME);
 
   // Ask the decision with the facts we have, then probe only what its next
-  // question needs. Published 场次 settle without touching the disk at all.
+  // question needs. Published sessions settle without touching the disk at all.
   const alreadyPublished = await stat(manifest.reservedOutputPath).catch(
     () => null
   );
@@ -669,11 +667,11 @@ export async function finalizeSession({
 
   if (decision.action === "repair_decode") {
     // The audio contract comes from the candidate the failed remux produced, so
-    // a repaired 成品 does not silently lose its audio track. That file is not
+    // a repaired output does not silently lose its audio track. That file is not
     // guaranteed to still be there — a crash between the failed validation and
     // the state write, or a workspace touched by hand, can leave it missing —
     // and `probe` throws on a missing file. A throw here would escape into the
-    // sweep and abort finalization for every other 场次, so a missing candidate
+    // sweep and abort finalization for every other session, so a missing candidate
     // is treated as "no audio contract to preserve" rather than an error.
     const requireAudio = await candidateHasAudio(env, originalCandidate);
     return recoverDecodeFailure({
@@ -704,7 +702,7 @@ export async function finalizeSession({
 
   if (decision.action !== "build_candidate") {
     // No action was named after probing everything. Refuse to guess: a silent
-    // fall-through here would either skip 收尾 or invent a state.
+    // fall-through here would either skip finalization or invent a state.
     throw new Error(`收尾未能判定下一步动作: ${decision.action}`);
   }
 
@@ -721,7 +719,7 @@ export async function finalizeSession({
 }
 
 /**
- * The main 收尾 loop: turn 片段 into a candidate, validate it, publish it.
+ * The main finalization loop: turn fragments into a candidate, validate it, publish it.
  *
  * The attempt budget is spent and persisted *before* the encode runs, so a
  * crash mid-encode cannot refund an attempt. The decode-repair path already

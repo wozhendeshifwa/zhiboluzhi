@@ -6,15 +6,15 @@ import {
 } from "../src/finalizer.mjs";
 
 /**
- * 收尾判定 tests.
+ * Finalization decision tests.
  *
  * These are the whole coverage story for "given these persisted facts about a
- * 场次, what does 收尾 do next". They call the pure decision directly: no HTTP
- * fixture, no subprocess, no FFmpeg. One entry state, one object literal, one
+ * session, what does finalization do next". They call the pure decision directly:
+ * no HTTP fixture, no subprocess, no FFmpeg. One state, one object literal, one
  * assertion.
  */
 
-test("a published 场次 only needs its workspace cleaned up", () => {
+test("a published session only needs its workspace cleaned up", () => {
   const decision = finalizeDecision({ state: "published" });
   assert.equal(decision.action, "cleanup_published");
 });
@@ -25,7 +25,7 @@ test("cleanup_pending: a failed workspace delete still routes to cleanup", () =>
 });
 
 test("cleanup_pending: a missing published file still routes to cleanup", () => {
-  // The 成品 vanished after publication, so cleanup must re-validate and
+  // The published file vanished after publication, so cleanup must re-validate
   // report published_file_missing rather than silently republishing.
   const decision = finalizeDecision({
     state: "cleanup_pending",
@@ -42,7 +42,7 @@ test("cleanup_pending: a retried cleanup that fails again still routes to cleanu
   assert.equal(decision.action, "cleanup_published");
 });
 
-test("verified with the 成品 in place resumes at cleanup, not at encoding", () => {
+test("a verified session with its published file in place resumes at cleanup", () => {
   // Covers a crash between the rename and the state write.
   const decision = finalizeDecision({
     state: "verified",
@@ -51,7 +51,7 @@ test("verified with the 成品 in place resumes at cleanup, not at encoding", ()
   assert.equal(decision.action, "cleanup_published");
 });
 
-test("verified without a 成品 does not route to cleanup", () => {
+test("a verified session without a published file does not route to cleanup", () => {
   const decision = finalizeDecision({
     state: "verified",
     publishedFileBytes: null
@@ -59,7 +59,7 @@ test("verified without a 成品 does not route to cleanup", () => {
   assert.notEqual(decision.action, "cleanup_published");
 });
 
-test("verified with a zero-byte 成品 does not route to cleanup", () => {
+test("a verified session with a zero-byte published file does not route to cleanup", () => {
   const decision = finalizeDecision({
     state: "verified",
     publishedFileBytes: 0
@@ -98,7 +98,7 @@ test("the audio contract is carried where the decision can supply it", () => {
   );
 });
 
-test("an in-progress 场次 asks for disk facts before it is decided", () => {
+test("an in-progress session asks for disk facts before it is decided", () => {
   for (const state of [
     "recording",
     "reconnecting",
@@ -132,7 +132,7 @@ test("an unknown or absent state is not treated as published", () => {
 
 const GIB = 1024 ** 3;
 
-test("low disk preserves the 场次 without publishing", () => {
+test("low disk preserves the session without publishing", () => {
   const decision = finalizeDecision({
     state: "finalizing",
     availableBytes: 2 * GIB,
@@ -152,9 +152,9 @@ test("sufficient disk does not preserve", () => {
   assert.notEqual(decision.action, "preserve_no_space");
 });
 
-test("the disk guard cuts off a 场次 that is mid-repair", () => {
+test("the disk guard cuts off a session that is mid-repair", () => {
   // This ordering is load-bearing: the guard runs before any state dispatch,
-  // so even an actively repairing 场次 is preserved rather than encoding into
+  // so even an actively repairing session is preserved rather than encoding into
   // a full volume.
   for (const state of ["repairing", "reencode_required", "remuxing", "validating"]) {
     assert.equal(
@@ -169,7 +169,7 @@ test("the disk guard cuts off a 场次 that is mid-repair", () => {
   }
 });
 
-test("a published 场次 is settled before the disk is ever probed", () => {
+test("a published session is settled before the disk is ever probed", () => {
   // Cleanup must still finish on a volume that has run out of space, so the
   // disk guard deliberately comes after the cleanup family.
   const decision = finalizeDecision({
@@ -187,7 +187,7 @@ test("without disk facts the decision asks for them instead of guessing", () => 
 
 const REPAIR_FACTS = { availableBytes: 200 * GIB, totalSessionBytes: 0 };
 
-test("a repairing 场次 resumes the repair as an interruption", () => {
+test("a repairing session resumes the repair as an interruption", () => {
   const decision = finalizeDecision({ state: "repairing", ...REPAIR_FACTS });
   assert.equal(decision.action, "repair_decode");
   assert.equal(decision.resumeInterrupted, true);
@@ -269,13 +269,13 @@ test("the main loop names its own, smaller encode budget", () => {
   );
 });
 
-test("a fresh 场次 builds a candidate and spends the first attempt", () => {
+test("a fresh session builds a candidate and spends the first attempt", () => {
   const decision = finalizeDecision({ state: "finalizing", ...REPAIR_FACTS });
   assert.equal(decision.action, "build_candidate");
   assert.equal(decision.attempt, 1);
 });
 
-test("a 场次 that already failed once retries with the second attempt", () => {
+test("a session that already failed once retries with the second attempt", () => {
   const decision = finalizeDecision({
     state: "finalizing",
     finalizeAttempts: 1,
@@ -286,7 +286,7 @@ test("a 场次 that already failed once retries with the second attempt", () => 
 });
 
 test("running out of attempts gives up instead of falling through", () => {
-  // This is what stops a corrupt 场次 from re-running FFmpeg on every sweep.
+  // This is what stops a corrupt session from re-running FFmpeg on every sweep.
   const decision = finalizeDecision({
     state: "finalizing",
     finalizeAttempts: 2,
@@ -295,13 +295,13 @@ test("running out of attempts gives up instead of falling through", () => {
   assert.equal(decision.action, "give_up");
 });
 
-test("a verified 场次 asks for the candidate fact before publishing", () => {
+test("a verified session asks for the candidate fact before publishing", () => {
   const decision = finalizeDecision({ state: "verified", ...REPAIR_FACTS });
   assert.equal(decision.action, "needs_candidate_facts");
   assert.equal(decision.candidateFilename, "output.partial.mp4");
 });
 
-test("a verified 场次 with its candidate on disk republishes directly", () => {
+test("a verified session with its candidate on disk republishes directly", () => {
   const decision = finalizeDecision({
     state: "verified",
     candidateBytes: 4096,
@@ -310,7 +310,7 @@ test("a verified 场次 with its candidate on disk republishes directly", () => 
   assert.equal(decision.action, "publish_verified");
 });
 
-test("a verified 场次 whose candidate is gone falls back to building one", () => {
+test("a verified session whose candidate is gone falls back to building one", () => {
   const decision = finalizeDecision({
     state: "verified",
     candidateBytes: 0,
@@ -341,7 +341,7 @@ test("a repair that stopped saving past the window is picked up again", () => {
   );
 });
 
-test("only a repairing 场次 is held", () => {
+test("only a repairing session is held", () => {
   for (const state of ["finalizing", "remuxing", "validating", "finalize_failed"]) {
     assert.equal(
       shouldHoldForActiveRepair(

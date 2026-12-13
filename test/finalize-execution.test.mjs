@@ -8,7 +8,7 @@ import { finalizeSession } from "../src/finalizer.mjs";
 import { resolveExecutable } from "../src/process-runner.mjs";
 
 /**
- * 收尾 execution tests that only the real media pipeline can answer.
+ * Finalization execution tests that only the real media pipeline can answer.
  *
  * Decision-level facts live in finalize-decision.test.mjs. What remains here is
  * behaviour you cannot observe without probing real media: that the fallback
@@ -76,7 +76,7 @@ async function generateSource(filename, size) {
   assert.equal(result.code, 0, result.stderr);
 }
 
-/** Two 片段 with different media signatures, forcing the encode fallback. */
+/** Two fragments with different media signatures, forcing the encode fallback. */
 async function incompatiblePair(root) {
   const first = path.join(root, "a.ts");
   const second = path.join(root, "b.ts");
@@ -206,8 +206,8 @@ test("a spent fallback budget is not offered a second time", async () => {
 
 test("a decode repair whose candidate is missing still settles", async () => {
   // The candidate the repair would re-encode is gone. This must resolve to a
-  // state rather than throwing out of 收尾, because a throw here aborts the
-  // periodic sweep for every other 场次.
+  // state rather than throwing out of finalization, because a throw here aborts
+  // the periodic sweep for every other session.
   const root = await mkdtemp(path.join(os.tmpdir(), "bili-rec-spend-"));
   const workDir = path.join(root, ".work", "damaged");
   const fragmentsDir = path.join(workDir, "fragments");
