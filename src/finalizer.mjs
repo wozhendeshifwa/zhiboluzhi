@@ -706,16 +706,38 @@ export async function finalizeSession({
     throw new Error(`收尾未能判定下一步动作: ${decision.action}`);
   }
 
-  return buildAndPublishCandidate({
-    manifest,
-    paths,
-    env,
-    now,
-    decision,
-    concatFile,
-    availableBytes,
-    totalBytes
-  });
+  // Run attempts in a loop against the facts probed once at entry. Re-deriving
+  // them per attempt would make a mid-finalization retry answer to a fresh disk
+  // reading, which this refactor deliberately does not change.
+  for (;;) {
+    const outcome = await buildAndPublishCandidate({
+      manifest,
+      paths,
+      env,
+      now,
+      decision,
+      concatFile,
+      availableBytes,
+      totalBytes
+    });
+    if (outcome !== "retry") {
+      return outcome;
+    }
+    decision = finalizeDecision({
+      ...baseFacts(),
+      availableBytes,
+      totalSessionBytes: totalBytes,
+      candidateBytes: 0
+    });
+    if (decision.action === "give_up") {
+      manifest.state = "finalize_failed";
+      await saveSession(manifest, paths);
+      return sessionResult(manifest, {
+        state: "finalize_failed",
+        error: manifest.lastError
+      });
+    }
+  }
 }
 
 /**
@@ -823,8 +845,7 @@ async function buildAndPublishCandidate({
     );
     manifest.state = "finalizing";
     await saveSession(manifest, paths);
-    // The attempt is spent; ask again for a retry or a final give-up.
-    return await finalizeSession({ manifest, paths, env, now });
+    return "retry";
   }
 }
 
