@@ -737,6 +737,11 @@ export async function finalizeSession({
         error: manifest.lastError
       });
     }
+    if (decision.action !== "build_candidate") {
+      // Only a retry or a give-up can follow a spent attempt: the state is
+      // "finalizing" and the disk facts are unchanged from entry.
+      throw new Error(`收尾重试未能判定下一步动作: ${decision.action}`);
+    }
   }
 }
 
