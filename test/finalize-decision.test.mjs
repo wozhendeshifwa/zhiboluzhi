@@ -165,3 +165,75 @@ test("without disk facts the decision defers instead of guessing", () => {
   const decision = finalizeDecision({ state: "finalizing" });
   assert.equal(decision.action, "defer");
 });
+
+const REPAIR_FACTS = { availableBytes: 200 * GIB, totalSessionBytes: 0 };
+
+test("a repairing 场次 resumes the repair as an interruption", () => {
+  const decision = finalizeDecision({ state: "repairing", ...REPAIR_FACTS });
+  assert.equal(decision.action, "repair_decode");
+  assert.equal(decision.resumeInterrupted, true);
+});
+
+test("reencode_required with a pending repair resumes the repair", () => {
+  const decision = finalizeDecision({
+    state: "reencode_required",
+    pendingDecodeRepair: true,
+    ...REPAIR_FACTS
+  });
+  assert.equal(decision.action, "repair_decode");
+  assert.equal(decision.resumeInterrupted, false);
+});
+
+test("reencode_required without a pending repair does not repair", () => {
+  const decision = finalizeDecision({
+    state: "reencode_required",
+    pendingDecodeRepair: false,
+    ...REPAIR_FACTS
+  });
+  assert.notEqual(decision.action, "repair_decode");
+});
+
+test("a decode failure is recognised from the typed fact alone", () => {
+  const decision = finalizeDecision({
+    state: "finalize_failed",
+    decodeRepairRequired: true,
+    ...REPAIR_FACTS
+  });
+  assert.equal(decision.action, "repair_decode");
+});
+
+test("a pre-existing workspace without the typed fact falls back to the message", () => {
+  // Workspaces written before decodeRepairRequired existed carry only the
+  // human-facing text. The fallback lives in one place so nothing else has to
+  // match on a message.
+  const decision = finalizeDecision({
+    state: "finalize_failed",
+    lastError: "完整解码校验失败: damaged H.264 frame",
+    ...REPAIR_FACTS
+  });
+  assert.equal(decision.action, "repair_decode");
+});
+
+test("an unrelated finalize_failed does not trigger a repair", () => {
+  const decision = finalizeDecision({
+    state: "finalize_failed",
+    lastError: "name_conflict: D:\\直播录制\\主播\\2026-11-29\\20-00_直播.mp4",
+    ...REPAIR_FACTS
+  });
+  assert.notEqual(decision.action, "repair_decode");
+});
+
+test("the repair path reports which candidate it resumes from", () => {
+  assert.equal(
+    finalizeDecision({
+      state: "repairing",
+      recoveryMode: "reencoded_after_decode_error",
+      ...REPAIR_FACTS
+    }).candidateFilename,
+    "output.repaired.partial.mp4"
+  );
+  assert.equal(
+    finalizeDecision({ state: "repairing", ...REPAIR_FACTS }).candidateFilename,
+    "output.partial.mp4"
+  );
+});

@@ -22,6 +22,9 @@ import {
 const FINALIZE_ATTEMPTS = 2;
 const REPAIR_STALE_MS = 2 * 60 * 60 * 1000;
 
+const ORIGINAL_CANDIDATE = "output.partial.mp4";
+const REPAIRED_CANDIDATE = "output.repaired.partial.mp4";
+
 class DecodeValidationError extends Error {}
 
 /**
@@ -84,15 +87,17 @@ export function finalizationSummary(result) {
  * before any state dispatch, so a 场次 mid-repair is still cut off by low disk).
  *
  * The contract is monotone: callers may ask with whatever facts they have
- * already probed. An action is only returned once the facts justify it, so a
- * caller that has not probed the disk yet simply gets a later action back and
- * must ask again after probing. This keeps the disk probe lazy — a published
- * 场次 is settled without ever touching `statfs`, which is what lets a broken
- * volume still finish cleaning up.
+ * already probed. When an action would need disk facts the caller has not
+ * supplied, the decision answers `needs_disk_facts` rather than guessing, and
+ * the caller probes and asks again. This keeps the disk probe lazy — a
+ * published 场次 is settled without ever touching `statfs`, which is what lets a
+ * broken volume still finish cleaning up.
  */
 export function finalizeDecision(facts) {
   const {
     state,
+    lastError = null,
+    pendingDecodeRepair = false,
     validationStreamTypes = null,
     publishedFileBytes = null,
     availableBytes = null,
@@ -127,7 +132,50 @@ export function finalizeDecision(facts) {
     return { action: "preserve_no_space", availableBytes, stopLine };
   }
 
+  // Decode repair. Three persisted shapes all mean "the candidate failed a full
+  // decode and we still owe it one re-encode attempt".
+  //
+  // The first arm is unreachable in production: `finalize_failed` deliberately
+  // carries no `recoverable` role, so the periodic sweep never hands it in. It
+  // is kept because it is the shape the resume path would take if that role
+  // decision were ever relaxed, and it is exercised by a direct call only.
+  if (
+    (state === "finalize_failed" && isDecodeRepairPending(facts)) ||
+    state === "repairing" ||
+    (state === "reencode_required" && pendingDecodeRepair)
+  ) {
+    return {
+      action: "repair_decode",
+      resumeInterrupted: state === "repairing",
+      candidateFilename: repairedCandidateFilename(facts)
+    };
+  }
+
   return { action: "defer" };
+}
+
+
+
+/**
+ * Whether a failed 收尾 was a decode failure that still owes a repair attempt.
+ *
+ * The typed fact is `decodeRepairRequired`, set when a full-decode validation
+ * fails. Workspaces written before that field existed carry only the
+ * human-facing error text, so the fallback reads its prefix — kept to this one
+ * place so the rest of 收尾 never has to match on a message. The fallback can be
+ * deleted once no `.work` directory can predate the typed field.
+ */
+function isDecodeRepairPending(facts) {
+  if (facts.decodeRepairRequired === true) {
+    return true;
+  }
+  return String(facts.lastError || "").startsWith("完整解码校验失败:");
+}
+
+function repairedCandidateFilename(facts) {
+  return facts.recoveryMode === "reencoded_after_decode_error"
+    ? REPAIRED_CANDIDATE
+    : ORIGINAL_CANDIDATE;
 }
 
 function concatEscape(filename) {
@@ -331,6 +379,7 @@ async function recoverDecodeFailure({
     manifest.reencodeAttempts = attempts + 1;
     manifest.state = "repairing";
     manifest.pendingDecodeRepair = false;
+    manifest.decodeRepairRequired = false;
     manifest.lastError = null;
     await saveSession(manifest, paths);
     await reencode(env, concatFile, repairedCandidate);
@@ -488,18 +537,27 @@ export async function finalizeSession({
       error: manifest.lastError
     });
   }
-  if (
-    (manifest.state === "finalize_failed" &&
-      String(manifest.lastError || "").startsWith("完整解码校验失败:")) ||
-    manifest.state === "repairing" ||
-    (manifest.state === "reencode_required" && manifest.pendingDecodeRepair)
-  ) {
+  const repairDecision = finalizeDecision({
+    state: manifest.state,
+    lastError: manifest.lastError || null,
+    decodeRepairRequired: manifest.decodeRepairRequired === true,
+    pendingDecodeRepair: manifest.pendingDecodeRepair === true,
+    recoveryMode: manifest.validation?.recoveryMode || null,
+    validationStreamTypes: manifest.validation?.streamTypes || null,
+    publishedFileBytes: alreadyPublished?.size || null,
+    availableBytes,
+    totalSessionBytes: totalBytes
+  });
+  if (repairDecision.action === "repair_decode") {
+    // The audio contract is read from the original candidate, which is always
+    // the file the failed remux produced; the repaired candidate does not exist
+    // yet on the first repair attempt.
     const requireAudio = (await probe(env, originalCandidate)).streams.some(
       stream => stream.codec_type === "audio"
     );
     return recoverDecodeFailure({
       manifest, paths, env, now, availableBytes, totalBytes, requireAudio,
-      resumeInterrupted: manifest.state === "repairing"
+      resumeInterrupted: repairDecision.resumeInterrupted
     });
   }
   if (manifest.state === "verified") {
@@ -590,6 +648,9 @@ export async function finalizeSession({
     } catch (error) {
       if (error instanceof DecodeValidationError) {
         manifest.lastError = error.message;
+        // Record the failure kind as a fact, so the resume path never has to
+        // match on the human-facing message again.
+        manifest.decodeRepairRequired = true;
         return recoverDecodeFailure({
           manifest, paths, env, now, availableBytes, totalBytes, requireAudio
         });
