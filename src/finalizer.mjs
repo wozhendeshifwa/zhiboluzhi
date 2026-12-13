@@ -594,21 +594,46 @@ export async function finalizeSession({
     finalizeAttempts: manifest.finalizeAttempts || 0
   });
 
+  // The decision may ask for a fact we have not probed yet. Loop until it
+  // names an action; each round probes exactly one more thing.
+  let totalBytes = null;
+  let availableBytes = null;
+  let candidatePath = null;
   let decision = finalizeDecision(baseFacts());
-  if (decision.action === "cleanup_published") {
-    return cleanupPublishedSession(manifest, paths, env, now);
-  }
 
-  const totalBytes = await sessionBytes(manifest);
-  const availableBytes = await availableDiskBytes(
-    path.dirname(paths.workDir),
-    env
-  );
-  decision = finalizeDecision({
-    ...baseFacts(),
-    availableBytes,
-    totalSessionBytes: totalBytes
-  });
+  for (let round = 0; round < 4; round += 1) {
+    if (decision.action === "cleanup_published") {
+      return cleanupPublishedSession(manifest, paths, env, now);
+    }
+
+    if (decision.action === "needs_disk_facts") {
+      totalBytes = await sessionBytes(manifest);
+      availableBytes = await availableDiskBytes(
+        path.dirname(paths.workDir),
+        env
+      );
+      decision = finalizeDecision({
+        ...baseFacts(),
+        availableBytes,
+        totalSessionBytes: totalBytes
+      });
+      continue;
+    }
+
+    if (decision.action === "needs_candidate_facts") {
+      candidatePath = path.join(paths.workDir, decision.candidateFilename);
+      const candidateInfo = await stat(candidatePath).catch(() => null);
+      decision = finalizeDecision({
+        ...baseFacts(),
+        availableBytes,
+        totalSessionBytes: totalBytes,
+        candidateBytes: candidateInfo?.size || 0
+      });
+      continue;
+    }
+
+    break;
+  }
 
   if (decision.action === "preserve_no_space") {
     manifest.state = "preserved_no_space";
@@ -642,33 +667,21 @@ export async function finalizeSession({
     });
   }
 
-  // `verified` splits on whether the validated candidate is still on disk,
-  // which only the filesystem knows. The decision asks for that fact rather
-  // than having the executor branch on the state string, so the executor keeps
-  // no state comparisons of its own.
-  if (decision.action === "needs_candidate_facts") {
-    const candidatePath = path.join(paths.workDir, decision.candidateFilename);
-    const candidateInfo = await stat(candidatePath).catch(() => null);
-    decision = finalizeDecision({
-      ...baseFacts(),
-      availableBytes,
-      totalSessionBytes: totalBytes,
-      candidateBytes: candidateInfo?.size || 0
+  if (decision.action === "publish_verified") {
+    const evidence = await validate(env, candidatePath, decision.requireAudio);
+    return await publishValidatedCandidate({
+      manifest,
+      paths,
+      candidate: candidatePath,
+      evidence,
+      now
     });
-    if (decision.action === "publish_verified") {
-      const evidence = await validate(
-        env,
-        candidatePath,
-        decision.requireAudio
-      );
-      return await publishValidatedCandidate({
-        manifest,
-        paths,
-        candidate: candidatePath,
-        evidence,
-        now
-      });
-    }
+  }
+
+  if (decision.action !== "build_candidate") {
+    // No action was named after probing everything. Refuse to guess: a silent
+    // fall-through here would either skip 收尾 or invent a state.
+    throw new Error(`收尾未能判定下一步动作: ${decision.action}`);
   }
 
   return buildAndPublishCandidate({
